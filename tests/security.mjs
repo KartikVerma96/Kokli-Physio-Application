@@ -287,6 +287,27 @@ console.log('\nIMPOSSIBLE BOOKINGS')
 }
 
 /* ========================================================================== */
+console.log('\nCERTIFICATES ONLY FOR NAMES WE SERVE')
+/* ========================================================================== */
+// Caddy asks /api/tls/ask before it requests a certificate for a clinic's
+// subdomain (DEPLOYMENT.md §10). A yes for any name would let anybody point a
+// domain at the server and burn through Let's Encrypt's limits for kokli.in.
+{
+  const root = (process.env.PLATFORM_DOMAIN || 'localhost').toLowerCase()
+  const ask = async (domain) =>
+    (await fetch(`http://localhost:3000/api/tls/ask?domain=${encodeURIComponent(domain)}`)).status
+  check((await ask(root)) === 200, 'the root domain may have a certificate')
+  check((await ask(`www.${root}`)) === 200, 'www may have a certificate')
+  check((await ask(`aarogya.${root}`)) === 200, 'a clinic that exists may have one')
+  check((await ask(`AAROGYA.${root.toUpperCase()}`)) === 200, 'names are compared without case')
+  check((await ask(`no-such-clinic.${root}`)) === 404, 'a slug no clinic has may not')
+  check((await ask(`a.aarogya.${root}`)) === 403, 'a name two levels down may not')
+  check((await ask('aarogya.example.com')) === 403, 'another domain may not')
+  check((await ask(`aarogya.${root}:443`)) === 403, 'a name with a port may not')
+  check((await ask('')) === 400, 'no name at all is a bad request')
+}
+
+/* ========================================================================== */
 console.log('\nTHE LEDGER CANNOT DRIFT')
 /* ========================================================================== */
 {

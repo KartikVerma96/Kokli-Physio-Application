@@ -6,9 +6,9 @@
 #
 #      git -C ~/kokli-src pull --ff-only && bash ~/kokli-src/deploy/server/bootstrap.sh
 #
-#  It creates everything Jenkins's deploy expects to find, and starts MySQL:
+#  It creates everything the deploy expects to find, and starts MySQL:
 #
-#    networks   kokli-network    Nginx Proxy Manager <-> the app
+#    networks   kokli-network    the reverse proxy <-> the app
 #               kokli-internal   the app <-> MySQL, with no route to the internet
 #    volume     kokli-db-data    the database's files
 #    folders    ~/kokli (with backups/), ~/kokli-db
@@ -17,8 +17,16 @@
 #    database   kokli-mysql, started and waited for until healthy
 #    cron       the scheduled jobs, in a marked block of this user's crontab
 #
-#  The reverse proxy's container is assumed to be called nginx-proxy-manager.
-#  If yours is called something else:  PROXY_CONTAINER=<name> bash .../bootstrap.sh
+#  WHICH REVERSE PROXY — KOKLI_PROXY
+#  ---------------------------------
+#    npm    (the default) somebody else's Nginx Proxy Manager is already on
+#           this server: the shared OVH server, DEPLOYMENT.md §7. Its container
+#           is assumed to be called nginx-proxy-manager; if not:
+#             PROXY_CONTAINER=<name> bash .../bootstrap.sh
+#    caddy  Kokli's own server, DEPLOYMENT.md §10. Also installs and starts
+#           Caddy as ~/kokli-proxy (deploy/caddy), which obtains and renews
+#           every certificate itself:
+#             KOKLI_PROXY=caddy bash .../bootstrap.sh
 #
 #  A run that worked ends with "== Done". Anything else stopped on an ERROR
 #  that says what to fix.
@@ -27,9 +35,11 @@
 #  ---------------------
 #  Print a secret, or put one on a command line. Overwrite an existing secret
 #  file. Touch an existing volume. Replace a compose file that is already in
-#  place: after the first deploy, Jenkins owns ~/kokli's, and ~/kokli-db's is
+#  place: after the first deploy, the deploy owns ~/kokli's, and ~/kokli-db's is
 #  changed by hand, deliberately (see the note where it is installed). Touch
-#  anything in the crontab outside its own marked block.
+#  anything in the crontab outside its own marked block. (~/kokli-proxy is the
+#  exception: Caddy's files are Kokli's own and hold no data, so every run
+#  installs the repository's and reloads Caddy.)
 # =============================================================================
 set -euo pipefail
 # ${var/pattern/replacement} below takes values literally: off, bash 5.2+ would
@@ -40,11 +50,18 @@ shopt -u patsub_replacement 2>/dev/null || true
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="$HOME/kokli"
 DB_DIR="$HOME/kokli-db"
+PROXY_DIR="$HOME/kokli-proxy"
 PROXY_CONTAINER="${PROXY_CONTAINER:-nginx-proxy-manager}"
+KOKLI_PROXY="${KOKLI_PROXY:-npm}"
 
 say()  { printf '   %s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
 die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+case "$KOKLI_PROXY" in
+  npm|caddy) ;;
+  *) die "KOKLI_PROXY is '$KOKLI_PROXY'. Use npm (a shared Nginx Proxy Manager) or caddy (Kokli's own server)." ;;
+esac
 
 # -----------------------------------------------------------------------------
 step "Checks"
@@ -55,13 +72,26 @@ docker compose version >/dev/null 2>&1 || die "The Docker Compose plugin is miss
 command -v openssl >/dev/null || die "openssl is missing: sudo apt install openssl"
 command -v crontab >/dev/null || die "cron is missing: sudo apt install cron"
 command -v flock   >/dev/null || die "flock is missing: sudo apt install util-linux"
-command -v jq      >/dev/null || die "jq is missing: sudo apt install jq"
-command -v python3 >/dev/null || die "python3 is missing: sudo apt install python3"
-for f in docker-compose.yml deploy/server/docker-compose.override.yml deploy/server/env.local.example \
-         deploy/server/check-env.js deploy/server/proxy-link.sh deploy/server/kokli-tls.sh \
-         deploy/kokli-db/docker-compose.yml deploy/kokli-db/init/01-grants.sql; do
+files="docker-compose.yml deploy/server/docker-compose.override.yml deploy/server/env.local.example
+       deploy/server/check-env.js deploy/kokli-db/docker-compose.yml deploy/kokli-db/init/01-grants.sql"
+if [ "$KOKLI_PROXY" = npm ]; then
+  # kokli-tls.sh needs these two; Caddy needs neither.
+  command -v jq      >/dev/null || die "jq is missing: sudo apt install jq"
+  command -v python3 >/dev/null || die "python3 is missing: sudo apt install python3"
+  files="$files deploy/server/proxy-link.sh deploy/server/kokli-tls.sh"
+else
+  files="$files deploy/caddy/docker-compose.yml deploy/caddy/Caddyfile"
+fi
+for f in $files; do
   [ -f "$REPO/$f" ] || die "Run this from a copy of the repository: $f is missing."
 done
+
+# The cron times below are written in UTC. On a clock set to India time every
+# job would run 5.5 hours early — the nightly backup at 20:30 instead of 02:00.
+# The app and MySQL keep India time themselves (TZ in the Dockerfile,
+# --default-time-zone in deploy/kokli-db), whatever the host's clock says.
+[ "$(date +%z)" = "+0000" ] \
+  || die "this server's clock is on $(date +%Z), not UTC, and the cron times here are UTC. Run: sudo timedatectl set-timezone Etc/UTC — then this again."
 
 # An old copy would install old files: an old cron block, and — on a new
 # server — an old database definition. Only "behind" stops the run; a copy
@@ -77,7 +107,8 @@ if git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
     say "WARNING: could not reach GitHub to check that $REPO is up to date"
   fi
 fi
-say "docker, compose, openssl, cron and flock are here; repository files found"
+say "docker, compose, openssl, cron and flock are here; repository files found; clock on UTC"
+say "reverse proxy: $KOKLI_PROXY"
 
 mkdir -p "$APP_DIR/backups" "$DB_DIR/init"
 
@@ -101,7 +132,10 @@ fi
   || say "WARNING: kokli-internal exists but is NOT internal — MySQL would have internet access. Recreate it with --internal."
 
 # The proxy reaches the app by container name, so it has to share a network
-# with it. This is how the other sites on this server are wired too.
+# with it. With KOKLI_PROXY=caddy, Caddy's own compose file puts it on
+# kokli-network (the "Reverse proxy" step below), and there is nothing to
+# connect here. With a shared Nginx Proxy Manager — how the other sites on that
+# server are wired too — it is connected by hand:
 #
 # `docker network connect` lasts until the proxy's container is RE-CREATED —
 # which is what upgrading it does — so its name is written down for the two
@@ -112,7 +146,10 @@ fi
 # which. Older Docker has no such flag, and keeps the first network by name.
 GW_PRIORITY=""
 if docker network connect --help 2>/dev/null | grep -q -- '--gw-priority'; then GW_PRIORITY="--gw-priority -1"; fi
-if docker container inspect "$PROXY_CONTAINER" >/dev/null 2>&1; then
+if [ "$KOKLI_PROXY" = caddy ]; then
+  rm -f "$APP_DIR/.proxy-container"
+  say "Caddy joins kokli-network through its own compose file"
+elif docker container inspect "$PROXY_CONTAINER" >/dev/null 2>&1; then
   if docker container inspect -f '{{range $k, $v := .NetworkSettings.Networks}} {{$k}} {{end}}' "$PROXY_CONTAINER" | grep -q ' kokli-network '; then
     say "$PROXY_CONTAINER is already on kokli-network"
   else
@@ -155,9 +192,13 @@ for pair in "docker-compose.yml:docker-compose.yml" "deploy/server/docker-compos
     say "installed ~/kokli/$to"
   fi
 done
-# Kokli's own, refreshed on every run: the cron lines below run them.
-install -m 755 "$REPO/deploy/server/proxy-link.sh" "$APP_DIR/proxy-link.sh" || die "could not install ~/kokli/proxy-link.sh."
-install -m 755 "$REPO/deploy/server/kokli-tls.sh" "$APP_DIR/kokli-tls.sh" || die "could not install ~/kokli/kokli-tls.sh."
+# Kokli's own, refreshed on every run: the cron lines below run them. Only
+# beside a shared Nginx Proxy Manager — Caddy renews its own certificates and
+# keeps its own network.
+if [ "$KOKLI_PROXY" = npm ]; then
+  install -m 755 "$REPO/deploy/server/proxy-link.sh" "$APP_DIR/proxy-link.sh" || die "could not install ~/kokli/proxy-link.sh."
+  install -m 755 "$REPO/deploy/server/kokli-tls.sh" "$APP_DIR/kokli-tls.sh" || die "could not install ~/kokli/kokli-tls.sh."
+fi
 
 # The database's own definition is changed only by a person, on purpose:
 # re-creating MySQL from a different definition — another server version, a
@@ -261,6 +302,56 @@ read -r tz coll <<<"$(docker exec kokli-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASS
 say "time zone +05:30, collation utf8mb4_unicode_ci"
 
 # -----------------------------------------------------------------------------
+if [ "$KOKLI_PROXY" = caddy ]; then
+step "Reverse proxy (Caddy)"
+# -----------------------------------------------------------------------------
+# Certificates and the Let's Encrypt account live in this volume. External, so
+# nothing typed in ~/kokli-proxy can delete it (see deploy/caddy).
+if docker volume inspect kokli-caddy-data >/dev/null 2>&1; then say "kokli-caddy-data exists — left exactly as it is"
+else
+  docker volume create kokli-caddy-data >/dev/null || die "could not create the volume kokli-caddy-data (Docker's reason is above)."
+  say "created kokli-caddy-data"
+fi
+
+# The domain Caddy serves is the app's own PLATFORM_DOMAIN, so the two can
+# never disagree. Written fresh on every run.
+domain="$(sed -n 's/^PLATFORM_DOMAIN=//p' "$APP_DIR/.env.local" | tail -n 1)"
+[[ "$domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
+  || die "PLATFORM_DOMAIN in ~/kokli/.env.local is '$domain' — Caddy needs the real domain, e.g. kokli.in."
+mkdir -p "$PROXY_DIR/caddy"
+printf 'KOKLI_DOMAIN=%s\n' "$domain" > "$PROXY_DIR/.env"
+
+# Checked before it is installed: a Caddyfile Caddy refuses must never replace
+# the one that is serving.
+caddy_image="$(sed -n 's/^ *image: *//p' "$REPO/deploy/caddy/docker-compose.yml" | head -n 1)"
+docker pull -q "$caddy_image" >/dev/null || die "could not pull $caddy_image (Docker's reason is above)."
+docker run --rm -e KOKLI_DOMAIN="$domain" -v "$REPO/deploy/caddy:/etc/caddy:ro" "$caddy_image" \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>"$PROXY_DIR/validate.log" \
+  || { cat "$PROXY_DIR/validate.log" >&2; die "Caddy refuses deploy/caddy/Caddyfile (its reason is above). Nothing was changed."; }
+rm -f "$PROXY_DIR/validate.log"
+install -m 644 "$REPO/deploy/caddy/Caddyfile" "$PROXY_DIR/caddy/Caddyfile"
+install -m 644 "$REPO/deploy/caddy/docker-compose.yml" "$PROXY_DIR/docker-compose.yml"
+say "installed ~/kokli-proxy (domain: $domain)"
+
+# Ports 80 and 443 must be free: on a server with another proxy, this is where
+# that shows.
+( cd "$PROXY_DIR" && docker compose up -d --quiet-pull 2>&1 | sed 's/^/   /' ) \
+  || die "Caddy did not start — Docker's reason is just above (is something else on port 80 or 443?)."
+# `up` re-creates the container only when its compose file changed. A changed
+# Caddyfile needs a reload; an unchanged one makes this a no-op. A container
+# that has only just started needs a moment before it accepts one.
+reloaded=no
+for i in $(seq 1 15); do
+  if docker exec kokli-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+    reloaded=yes; break
+  fi
+  sleep 1
+done
+[ "$reloaded" = yes ] || say "WARNING: Caddy did not reload its config — see: docker logs kokli-caddy"
+say "kokli-caddy is running on ports 80 and 443"
+fi
+
+# -----------------------------------------------------------------------------
 step "Scheduled jobs (crontab)"
 # -----------------------------------------------------------------------------
 # One marked block, replaced whole on every run, so running this twice never
@@ -277,7 +368,8 @@ step "Scheduled jobs (crontab)"
 #                           upgrade of the proxy dropped it (only with a proxy)
 #   03:41 UTC = 09:11 IST   the *.kokli.in certificate, renewed when due and
 #                           handed to the proxy (kokli-tls.sh; until
-#                           DEPLOYMENT.md 7d made one, it does nothing)
+#                           DEPLOYMENT.md 7d made one, it does nothing).
+#                           Only with Nginx Proxy Manager: Caddy renews its own.
 #
 # The backup and the restore test run in a one-off container of their own,
 # under the same lock a deploy takes (~/kokli/.kokli.lock): a deploy swapping
@@ -301,13 +393,20 @@ CRON_BLOCK="$(cat <<'CRON'
 30 21 * * 6  cd $HOME/kokli && date -u >> backup.log && flock --verbose -w 3600 .kokli.lock docker compose run --rm --no-deps -T --name kokli-verify-$$ kokli node scripts/backup.js --verify < /dev/null >> backup.log 2>&1
 0 21 * * *   docker exec kokli node -e "fetch('http://127.0.0.1:3000/api/cron/subscriptions',{method:'POST',headers:{authorization:'Bearer '+process.env.CRON_SECRET}}).then(r=>{console.log(new Date().toISOString(),'subscriptions',r.status);process.exit(r.ok?0:1)},e=>{console.error(e.message);process.exit(1)})" >> $HOME/kokli/cron.log 2>&1
 */10 * * * * docker exec kokli node -e "fetch('http://127.0.0.1:3000/api/cron/whatsapp',{method:'POST',headers:{authorization:'Bearer '+process.env.CRON_SECRET}}).then(r=>{console.log(new Date().toISOString(),'whatsapp',r.status);process.exit(r.ok?0:1)},e=>{console.error(e.message);process.exit(1)})" >> $HOME/kokli/cron.log 2>&1
-41 3 * * *   /bin/bash $HOME/kokli/kokli-tls.sh renew >> $HOME/kokli/tls.log 2>&1
+TLS_LINE
 PROXY_LINE
 # <<< kokli <<<
 CRON
 )"
+if [ "$KOKLI_PROXY" = npm ]; then
+  CRON_BLOCK="${CRON_BLOCK/TLS_LINE/41 3 * * *   /bin/bash \$HOME/kokli/kokli-tls.sh renew >> \$HOME/kokli/tls.log 2>&1}"
+else
+  CRON_BLOCK="${CRON_BLOCK/TLS_LINE/# (certificates: Caddy, in ~/kokli-proxy, renews its own)}"
+fi
 if [ -f "$APP_DIR/.proxy-container" ]; then
   CRON_BLOCK="${CRON_BLOCK/PROXY_LINE/*/5 * * * *  /bin/sh \$HOME/kokli/proxy-link.sh >> \$HOME/kokli/cron.log 2>&1}"
+elif [ "$KOKLI_PROXY" = caddy ]; then
+  CRON_BLOCK="${CRON_BLOCK/PROXY_LINE/# (Caddy joins kokli-network through its own compose file)}"
 else
   CRON_BLOCK="${CRON_BLOCK/PROXY_LINE/# (no proxy container was found, so nothing reconnects one)}"
 fi
@@ -356,4 +455,8 @@ step "Done"
 # -----------------------------------------------------------------------------
 say "The server side is ready. Before the first deploy, the database needs its"
 say "one-time set-up — schema, migrations, removing the demo clinic, the owner's"
-say "password — in DEPLOYMENT.md §7b. Jenkins does everything after that."
+if [ "$KOKLI_PROXY" = caddy ]; then
+  say "password — in DEPLOYMENT.md §10. GitHub Actions deploys everything after that."
+else
+  say "password — in DEPLOYMENT.md §7b. Jenkins does everything after that."
+fi

@@ -1,0 +1,364 @@
+# =============================================================================
+#  Deploy — after CI passes on main, build the image and put it live
+# =============================================================================
+#  Kokli's own server (DEPLOYMENT.md §10). Two jobs, the same steps the
+#  Jenkinsfile runs on the shared server:
+#
+#    image   build the production image on GitHub's runner — never on the
+#            server, which is busy serving patients — then prove it: it boots
+#            and reports its version, and it builds the real schema, applies
+#            every migration, backs it up and restores the backup against the
+#            MySQL production runs. Only then is it pushed to GitHub's registry
+#            as ghcr.io/<owner>/kokli:<12-character commit>.
+#
+#    deploy  deploy/server/deploy.sh, run ON the server and detached from this
+#            job: backup, migrations, swap, health check, and a rollback to the
+#            previous image if the new one is not healthy within 90 seconds.
+#            This job only starts it, follows its log and reads its result.
+#            Cancelling the run, or the job timing out, never stops a deploy
+#            half-way through a swap.
+#
+#  WHEN IT RUNS
+#  ------------
+#  When the CI workflow (ci.yml — both jobs, the full suite included) succeeds
+#  for a push to main, for that exact commit. Or by hand, from the Actions tab
+#  (Run workflow, on main): the commit at the tip of main, without waiting for
+#  CI. And not at all until the repository variable KOKLI_DEPLOY_HOST is set —
+#  until then every run is skipped, not failed.
+#
+#  SETTINGS (repository → Settings → Secrets and variables → Actions)
+#  ------------------------------------------------------------------
+#    variables  KOKLI_DEPLOY_HOST       the server's address
+#               KOKLI_DEPLOY_USER       the account deploys log in as (default kokli)
+#               KOKLI_SITE_URL          https://kokli.in — compiled into the
+#                                       JavaScript browsers download, so it has
+#                                       to be known when the image is built
+#               KOKLI_SSH_KNOWN_HOSTS   the server's host key, from
+#                                       `ssh-keyscan -t ed25519 <host>`; nothing
+#                                       is trusted on first sight
+#    secret     KOKLI_SSH_KEY           the private half of the deploy key,
+#                                       allowed in that account's authorized_keys
+#
+#  The registry needs no setting: each job uses its own short-lived
+#  GITHUB_TOKEN, and the server's login with it is undone when the deploy ends.
+# =============================================================================
+
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time. A newer one waits for the running one rather than
+# cancelling it; deploy.sh also refuses to start an older run after a newer.
+concurrency:
+  group: kokli-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and test the image
+    if: >-
+      vars.KOKLI_DEPLOY_HOST != '' && (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # The commit CI tested — not whatever main is by the time this runs.
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      SITE_URL: ${{ vars.KOKLI_SITE_URL }}
+      # The production database's version and settings (deploy/kokli-db).
+      MYSQL_IMAGE: mysql:9.7
+      MYSQL_FLAGS: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-time-zone=+05:30
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      tag: ${{ steps.names.outputs.tag }}
+      sha: ${{ steps.names.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Name the image
+        id: names
+        run: |
+          # An image for kokli.in built with localhost in it would ship broken
+          # links and canonical URLs to every patient — so refuse, not guess.
+          if [ -z "$SITE_URL" ]; then
+            echo "::error::The repository variable KOKLI_SITE_URL is not set (e.g. https://kokli.in). Add it beside KOKLI_DEPLOY_HOST, then run this again."
+            exit 1
+          fi
+          # Registry paths must be lower case; the owner's name is not.
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "image=ghcr.io/$owner/kokli"
+            echo "tag=${SHA:0:12}"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "TAG=${SHA:0:12}" >> "$GITHUB_ENV"
+          echo "BUILD_REF=kokli-ci:${SHA:0:12}" >> "$GITHUB_ENV"
+
+      # Lint runs inside this build: the Dockerfile's `build` stage waits for its
+      # `check` stage. --pull: the newest base images, so security fixes in
+      # Debian reach production without anybody remembering to ask. amd64: the
+      # server's processor.
+      - name: Build
+        run: |
+          docker build --pull --progress plain --platform linux/amd64 \
+            --build-arg NEXT_PUBLIC_SITE_URL="$SITE_URL" \
+            --build-arg KOKLI_VERSION="$TAG" \
+            -t "$BUILD_REF" .
+
+      # ---------------------------------------------------------------------
+      #  A BUILT IMAGE CAN STILL BE AN IMAGE THAT CANNOT START
+      # ---------------------------------------------------------------------
+      #  Start the real production server with throwaway secrets and NO
+      #  database, and ask /api/health. The right answer is a 503 saying the
+      #  database is unreachable, carrying this commit's id: the image boots,
+      #  serves HTTP, runs the compiled routes and knows which version it is.
+      - name: The image boots
+        run: |
+          SMOKE="$(docker run -d --network none --memory=1g \
+            -e AUTH_SECRET=smoke-test-only-not-a-real-secret \
+            -e PLATFORM_ENCRYPTION_KEY=smoke-test-only-not-a-real-key \
+            -e DB_HOST=127.0.0.1 "$BUILD_REF")"
+          trap 'docker rm -fv "$SMOKE" >/dev/null 2>&1 || true' EXIT
+          body=""
+          for _ in $(seq 1 60); do
+            body="$(docker exec "$SMOKE" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>r.text()).then(t=>console.log(t)).catch(()=>process.exit(1))" 2>/dev/null || true)"
+            [ -n "$body" ] && break
+            sleep 2
+          done
+          echo "health endpoint answered: ${body:-nothing}"
+          if [ -z "$body" ] || ! printf '%s' "$body" | grep -q "$TAG"; then
+            echo "::error::The image did not boot and report version $TAG."
+            docker logs --tail 80 "$SMOKE" || true
+            exit 1
+          fi
+
+      # ---------------------------------------------------------------------
+      #  A BACKUP IS ONLY A BACKUP IF IT RESTORES
+      # ---------------------------------------------------------------------
+      #  Every deploy begins with scripts/backup.js and scripts/migrate.js, run
+      #  with THIS image. So prove, against the MySQL production runs, that it
+      #  can build the real schema, apply every migration, back it up and
+      #  restore the backup — before any patient record depends on it.
+      - name: Schema, migrations, backup and restore
+        run: |
+          NET="kokli-ci-$GITHUB_RUN_ID"
+          docker network create --internal "$NET" >/dev/null
+          # MYSQL_FLAGS is several flags: unquoted on purpose.
+          # shellcheck disable=SC2086
+          DB="$(docker run -d --network "$NET" --network-alias db --memory=1g \
+            -e MYSQL_ROOT_PASSWORD=ci-root -e MYSQL_DATABASE=physio_clinic \
+            -e MYSQL_USER=kokli -e MYSQL_PASSWORD=ci-kokli-password \
+            "$MYSQL_IMAGE" $MYSQL_FLAGS)"
+          trap 'docker rm -fv "$DB" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true' EXIT
+          # The image runs a temporary server first, with networking off; the
+          # second "ready for connections" is the real one.
+          for _ in $(seq 1 90); do
+            if docker exec "$DB" mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 \
+               && [ "$(docker logs "$DB" 2>&1 | grep -c 'ready for connections')" -ge 2 ]; then break; fi
+            sleep 2
+          done
+          docker exec -i "$DB" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' < deploy/kokli-db/init/01-grants.sql
+          docker run --rm --memory=1g --network "$NET" \
+            -e DB_HOST=db -e DB_USER=kokli -e DB_PASSWORD=ci-kokli-password \
+            -e DB_NAME=physio_clinic -e BACKUP_DIR=/tmp/backups "$BUILD_REF" sh -c '
+            set -e
+            echo "-- the image keeps India time: offset $(node -p "new Date().getTimezoneOffset() * -1") minutes"
+            [ "$(node -p "new Date().getTimezoneOffset() * -1")" = 330 ]
+            node scripts/setup-db.js > /tmp/setup.log 2>&1 || { tail -30 /tmp/setup.log; exit 1; }
+            grep -q "Database ready" /tmp/setup.log || { tail -30 /tmp/setup.log; exit 1; }
+            echo "-- schema and seed created"
+            node scripts/migrate.js > /tmp/migrate.log 2>&1 || { tail -30 /tmp/migrate.log; exit 1; }
+            tail -3 /tmp/migrate.log
+            node scripts/migrate.js --pending
+            node scripts/backup.js
+            node scripts/backup.js --verify
+          '
+          echo "this image migrates the real schema, backs it up, and the backup restores"
+
+      # The compose files are the other half of a deploy; a typo in them would
+      # otherwise first be found on the server. Parsed with the server's
+      # override merged in, without starting anything. An empty .env.local
+      # stands in for the real one.
+      - name: Compose files parse
+        run: |
+          : > .env.local
+          docker compose -f docker-compose.yml -f deploy/server/docker-compose.override.yml config -q
+          KOKLI_DOMAIN=kokli.in docker compose -f deploy/caddy/docker-compose.yml config -q
+          docker run --rm -e KOKLI_DOMAIN=kokli.in -v "$PWD/deploy/caddy:/etc/caddy:ro" caddy:2 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      # Every check above passed: only now does the image get the commit's tag,
+      # the one the deploy, the server's .env and its backups refer to.
+      - name: Push to GitHub's registry
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$BUILD_REF" "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          docker logout ghcr.io
+          echo "pushed $IMAGE:$TAG"
+
+  deploy:
+    name: Deploy to the server
+    needs: image
+    runs-on: ubuntu-latest
+    # The deploy itself has its own limits on the server (deploy.sh); this only
+    # bounds how long the job follows it.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_TO: ${{ vars.KOKLI_DEPLOY_HOST }}
+      SSH_USER: ${{ vars.KOKLI_DEPLOY_USER || 'kokli' }}
+      IMAGE_REF: ${{ needs.image.outputs.image }}:${{ needs.image.outputs.tag }}
+      IMAGE_TAG: ${{ needs.image.outputs.tag }}
+      SITE_URL: ${{ vars.KOKLI_SITE_URL }}
+      REGISTRY: ghcr.io
+    steps:
+      # The deploy script and compose files that belong to this commit.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.image.outputs.sha }}
+
+      - name: SSH key and the server's host key
+        env:
+          SSH_KEY: ${{ secrets.KOKLI_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.KOKLI_SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::Set the secret KOKLI_SSH_KEY and the variable KOKLI_SSH_KNOWN_HOSTS (DEPLOYMENT.md §10)."
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          ( umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/kokli )
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Deploy
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Every `remote` not fed a script gets /dev/null as its input: ssh
+          # would otherwise read this step's. StrictHostKeyChecking=yes: the
+          # host key is the one in KOKLI_SSH_KNOWN_HOSTS, or nothing.
+          remote() {
+            ssh -i ~/.ssh/kokli -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes -o ServerAliveInterval=30 "$SSH_USER@$DEPLOY_TO" "$@"
+          }
+          send() {
+            scp -q -i ~/.ssh/kokli -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes "$1" "$SSH_USER@$DEPLOY_TO:$2"
+          }
+
+          # 1. Is the server ready?
+          remote bash -s < deploy/server/preflight.sh
+
+          # 2. Everything this deploy brings is named after its run, so a deploy
+          #    still running from an earlier run is never handed this one's
+          #    files. Run names begin with the time, so they sort.
+          RUN="$(date -u +%Y%m%d-%H%M%S)-gh$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          send deploy/server/deploy.sh "kokli/deploy-$RUN.sh"
+          send docker-compose.yml "kokli/deploy-$RUN.compose.yml"
+          if remote test -f kokli/docker-compose.override.yml </dev/null; then
+            send deploy/server/docker-compose.override.yml "kokli/deploy-$RUN.override.yml"
+          fi
+
+          # 3. Let the server pull this image. Through stdin, so the token is in
+          #    no command line and no log, and into a Docker config of Kokli's
+          #    own (~/kokli/.docker). The deploy logs out again when done, and
+          #    the token itself expires with this job.
+          printf '%s' "$GHCR_TOKEN" | remote "DOCKER_CONFIG=~/kokli/.docker docker login $REGISTRY -u $GITHUB_ACTOR --password-stdin" >/dev/null
+          echo "server logged in to $REGISTRY"
+
+          # 4. The deploy: started detached on the server, then followed.
+          PID="$(remote bash "kokli/deploy-$RUN.sh" --start "$IMAGE_REF" "$IMAGE_TAG" "$RUN" "$REGISTRY" </dev/null || true)"
+          if [ -z "$PID" ]; then
+            echo "::error::The deploy did not start on the server. What it wrote:"
+            remote "cat kokli/deploy-$RUN.log" </dev/null || true
+            exit 1
+          fi
+          echo "deploying on the server: process $PID, log ~/kokli/deploy-$RUN.log"
+          remote "tail -n +1 -f --pid=$PID kokli/deploy-$RUN.log" </dev/null || true
+
+          # One failed ssh connection (ssh's own exit code, 255) says nothing
+          # about the deploy, which carries on regardless: ask again, for up to
+          # five minutes, before giving up. running: 0 still running there,
+          # 1 it has ended, 2 the server could not be asked.
+          fetch() {
+            tries=0
+            while :; do
+              if remote "$1" </dev/null; then return 0; else said=$?; fi
+              [ "$said" = 255 ] || return "$said"
+              tries=$((tries + 1))
+              [ "$tries" -lt 20 ] || return 255
+              sleep 15
+            done
+          }
+          running() {
+            if fetch "grep -q deploy-$RUN /proc/$PID/cmdline 2>/dev/null || exit 1"; then return 0; else said=$?; fi
+            [ "$said" = 255 ] && return 2
+            return 1
+          }
+          lost=no
+          while :; do
+            if running; then
+              lost=yes
+              echo "(the log stream broke off; the deploy is still running on the server - waiting for it)"
+              sleep 15
+            else
+              ended=$?
+              break
+            fi
+          done
+          if [ "$ended" = 2 ]; then
+            echo "::error::Lost contact with the server. The deploy may still be running there: read ~/kokli/deploy-$RUN.log and ~/kokli/deploy-$RUN.result before touching anything."
+            exit 1
+          fi
+          fetch "cat kokli/deploy-$RUN.log" > deploy-remote.log || true
+          if [ "$lost" = yes ]; then cat deploy-remote.log; fi
+
+          # Done means both: exit code 0, and the last line the deploy prints
+          # only once the new version is live and healthy.
+          result="$(fetch "cat kokli/deploy-$RUN.result 2>/dev/null" || true)"
+          if [ "$result" = 0 ] && grep -qxF "KOKLI-DEPLOYED $IMAGE_REF" deploy-remote.log; then
+            echo "the server reports $IMAGE_REF live and healthy"
+          elif [ -z "$result" ]; then
+            echo "::error::The deploy on the server stopped without finishing (killed, or the machine restarted). On the server: cd ~/kokli && docker compose ps"
+            exit 1
+          else
+            echo "::error::The deploy on the server did not go live (exit $result) - its log is above, and in ~/kokli/deploy-$RUN.log."
+            exit 1
+          fi
+
+      # From the outside, the way a patient arrives: DNS, TLS, Caddy. Asked from
+      # the server itself. The server has just said the app is healthy, so a
+      # failure here is in front of the app, not in this deploy: a warning on
+      # the run, not a failure.
+      - name: Reachable through the domain
+        run: |
+          if ssh -i ~/.ssh/kokli -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes "$SSH_USER@$DEPLOY_TO" \
+               "curl -sf --max-time 15 $SITE_URL/api/health" </dev/null | grep -q "$IMAGE_TAG"; then
+            echo "$SITE_URL is serving $IMAGE_TAG"
+          else
+            echo "::warning::$IMAGE_TAG is live on the server, but $SITE_URL/api/health did not answer with it. What is wrong is in front of the app: DNS, the certificate or Caddy (DEPLOYMENT.md §10)."
+          fi
+
+      - name: Forget the key
+        if: always()
+        run: rm -f ~/.ssh/kokli
