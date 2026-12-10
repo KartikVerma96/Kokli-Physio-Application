@@ -4,12 +4,13 @@ Everything needed to take this from a laptop to `kokli.in`, in the order it has
 to happen. Written for one server running everything, because that is what the
 application is: one Node process and one MySQL.
 
-> **Kokli's own server is §7.** It is a shared machine that already runs Docker,
-> Jenkins and Nginx Proxy Manager, so it needs only DNS (§2) and §7 — the app and
-> its database in containers, deployed by Jenkins on every push to `main`. §1 and
-> §3–§6 describe the other way: a dedicated server built by hand, with Node, MySQL
-> and Caddy installed directly. Both are kept: §3–§6 is how to start again on a
-> machine without Docker, §7a–§7b on any machine with it.
+> **Kokli is moving to a server of its own: §10** (Hostinger, Mumbai) — the same
+> containers, with Caddy in front and GitHub Actions deploying. Until the move is
+> finished, **§7** still describes the live one: a shared machine that already runs
+> Docker, Jenkins and Nginx Proxy Manager, deployed by Jenkins on every push to
+> `main`. §1 and §3–§6 describe the other way: a dedicated server built by hand,
+> with Node, MySQL and Caddy installed directly. All are kept: §3–§6 is how to
+> start again on a machine without Docker.
 
 ---
 
@@ -929,3 +930,165 @@ Still to do:
       restore test alerting someone (a dead-man's-switch ping such as healthchecks.io)
 - [ ] An uptime monitor with certificate-expiry alerts on kokli.in and one clinic
 - [ ] The legal pages carry the real company details (they already do — `config/platform.js`)
+
+---
+
+## 10. Kokli's own server: Hostinger, Caddy, GitHub Actions
+
+A Hostinger KVM 2 in Mumbai (Ubuntu 24.04, 2 vCPU, 8 GB, 100 GB) that runs Kokli and
+nothing else. The app, MySQL, the deploy script and the backups are exactly §7's;
+what changes is everything around them:
+
+| | §7, the shared server | §10, Kokli's own |
+|---|---|---|
+| TLS and the way in | the friend's Nginx Proxy Manager, `kokli-tls.sh` | Caddy, `~/kokli-proxy` (`deploy/caddy`) |
+| Clinic certificates | one `*.kokli.in`, DNS challenge, Hostinger token | one per clinic, on demand — no token |
+| Builds | Jenkins, on the server | GitHub Actions, on GitHub's runner |
+| Deploys | Jenkins → `deploy.sh` | `.github/workflows/deploy.yml` → the same `deploy.sh` |
+| Image | stays on the server | `ghcr.io/<owner>/kokli:<commit>`, pulled by the server |
+
+```
+git push ──► GitHub ──► CI (ci.yml): lint, build, the full suite
+                          └─ passed on main ──► Deploy (deploy.yml)
+                                                  image: build, boot, schema/migrations/backup/restore, push to ghcr.io
+                                                  deploy: ssh → deploy.sh: backup → migrations → swap → health → (roll back)
+
+patients ──► kokli-caddy :80/:443 ──kokli-network──► kokli (app) ──kokli-internal──► kokli-mysql
+```
+
+**Certificates.** `kokli.in` and `www.kokli.in` (which redirects to `kokli.in`) get
+ordinary certificates when Caddy starts. A clinic's subdomain gets its own the first
+time anyone opens it: Caddy holds that handshake for a few seconds, asks the app
+whether the name belongs to a clinic (`app/api/tls/ask`), and only then asks Let's
+Encrypt. Nothing on the server can change DNS. Let's Encrypt allows 50 new
+certificates a week for kokli.in; renewals do not count. Caddy renews every
+certificate itself.
+
+### 10a. The server, once (as root)
+
+Done on 2026-12-10, except the clock, which has to go back to UTC: the cron times in
+bootstrap.sh are UTC, and bootstrap now refuses any other. India time lives in MySQL
+(`+05:30`) and in the app's image (`TZ`), never on the host.
+
+```bash
+timedatectl set-timezone Etc/UTC
+apt-get update && apt-get -y full-upgrade && apt-get -y install ufw unattended-upgrades git
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+ufw allow 22/tcp && ufw allow 80/tcp && ufw allow 443/tcp && ufw allow 443/udp && ufw --force enable
+
+# Key-only SSH. 00- sorts before cloud-init's 50-, and sshd keeps the first value it reads.
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' \
+  > /etc/ssh/sshd_config.d/00-kokli.conf && sshd -t && systemctl reload ssh
+```
+
+Docker from Docker's own repository (docs.docker.com/engine/install/ubuntu), with
+`docker-compose-plugin`, and `/etc/docker/daemon.json` capping container logs:
+`{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }`.
+
+ufw is not what keeps MySQL and the app private — Docker's published ports go around
+it. They publish nothing; only Caddy publishes 80 and 443.
+
+The account that runs Kokli, and that GitHub Actions logs in as. Its `docker` group is
+root in all but name, so it gets nothing else. Two keys: yours, and a deploy key made
+for GitHub alone — `restrict` takes away forwarding and terminals, which a deploy
+never needs:
+
+```bash
+adduser --disabled-password --gecos '' kokli && usermod -aG docker kokli
+install -d -m 700 -o kokli -g kokli /home/kokli/.ssh
+cat > /home/kokli/.ssh/authorized_keys <<'KEYS'
+ssh-ed25519 AAAA…your key… you
+restrict ssh-ed25519 AAAA…the deploy key… kokli-github-deploy
+KEYS
+chown kokli:kokli /home/kokli/.ssh/authorized_keys && chmod 600 /home/kokli/.ssh/authorized_keys
+```
+
+Then, as `kokli`:
+
+```bash
+git clone https://github.com/KartikVerma96/Kokli-Physio-Application.git ~/kokli-src
+KOKLI_PROXY=caddy bash ~/kokli-src/deploy/server/bootstrap.sh
+```
+
+It creates the networks and volumes, `~/kokli`, `~/kokli-db` and `~/kokli-proxy`,
+generates the secrets, starts MySQL and Caddy, and installs the cron block. Re-run it
+after changing `deploy/caddy/Caddyfile`: it validates the new file before installing it
+and reloads Caddy.
+
+### 10b. DNS
+
+At Hostinger (hPanel → Domains → kokli.in → DNS), both pointing at the server:
+
+| Type | Name | Points to |
+|---|---|---|
+| A | `@` | the server's IPv4 address |
+| A | `*` | the server's IPv4 address |
+
+No AAAA record (see the Caddyfile). Lower the TTL to 300 a day before switching, so a
+mistake is five minutes long. Caddy cannot obtain kokli.in's certificate until this
+points at it; until then it retries by itself.
+
+### 10c. The database's first contents, once
+
+The first image is built on the server from the clone — every later one comes from
+GitHub. Then the same steps as §7b, from step 1:
+
+```bash
+cd ~/kokli-src && git pull --ff-only && TAG=$(git rev-parse --short=12 HEAD)
+docker build -t kokli:$TAG --build-arg NEXT_PUBLIC_SITE_URL=https://kokli.in --build-arg KOKLI_VERSION=$TAG .
+echo "KOKLI_IMAGE=kokli:$TAG" > ~/kokli/.env && cd ~/kokli
+# … §7b steps 1–6: setup-db, migrate, remove-demo.sql, the owner's password,
+#   a backup and its restore, then up and /api/health.
+```
+
+The integrations in `~/kokli/.env.local` (SMTP, Google, Razorpay, WhatsApp, TURN)
+start empty; each falls back to printing to the log. Fill them in, then
+`cd ~/kokli && docker compose up -d --force-recreate kokli` (a restart does not
+re-read env files). `PLATFORM_ENCRYPTION_KEY` encrypts clinics' stored keys: keep a
+copy off the server — without it a restored backup cannot read them.
+
+### 10d. GitHub Actions
+
+Repository → Settings → Secrets and variables → Actions:
+
+| Kind | Name | Value |
+|---|---|---|
+| variable | `KOKLI_DEPLOY_HOST` | the server's IP address — set this **last**: it switches deploys on |
+| variable | `KOKLI_DEPLOY_USER` | `kokli` |
+| variable | `KOKLI_SITE_URL` | `https://kokli.in` |
+| variable | `KOKLI_SSH_KNOWN_HOSTS` | the output of `ssh-keyscan -t ed25519 <server IP>` |
+| secret | `KOKLI_SSH_KEY` | the deploy key's private half |
+
+The image goes to `ghcr.io/<owner>/kokli`. If that package already exists and a push
+is refused, give the repository write access to it: the package's settings → Manage
+Actions access.
+
+From then on a push to `main` deploys once CI passes, and Actions → Deploy → Run
+workflow redeploys the tip of `main` by hand. What a deploy does, step by step, and
+what a failure leaves behind, is §7e: it is the same `deploy.sh`.
+
+### 10e. Check
+
+```bash
+curl -s https://kokli.in/api/health                          # {"ok":true,"version":"<commit>"}
+curl -sI http://kokli.in/ | head -1                          # 301 or 308 → https
+curl -sI https://www.kokli.in/ | grep -i location            # https://kokli.in/
+echo | openssl s_client -connect kokli.in:443 -servername aarogya.kokli.in 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -enddate            # CN = aarogya.kokli.in, ~90 days out
+curl -s -o /dev/null -w '%{http_code}\n' https://kokli.in/api/tls/ask?domain=kokli.in   # 404 from outside
+```
+
+An invented `X-Real-IP` must get nowhere — the sign-in throttle counts attempts by
+it. The Caddyfile's `header_up X-Real-IP {remote_host}` writes over whatever the
+client sent; never remove that line. To see it work, put a header-echo container on
+`kokli-network` for a minute and point a test request through Caddy at it — the
+address it reports must be yours, not the one you sent.
+
+### 10f. Leaving the shared server
+
+Once kokli.in answers from here, and a deploy has gone through GitHub Actions: §7g on
+the shared server (the cron block first, then the containers, the proxy hosts and
+certificates in the friend's Nginx Proxy Manager, and the Jenkins job). Then the
+Jenkinsfile, `kokli-tls.sh`, `npm-upgrade.sh`, `proxy-link.sh` and the `npm` mode of
+bootstrap.sh can go from the repository.

@@ -1,0 +1,90 @@
+# =============================================================================
+#  Caddy in front of Kokli — TLS, and the way in from the internet
+# =============================================================================
+#  Installed by deploy/server/bootstrap.sh (KOKLI_PROXY=caddy) as
+#  ~/kokli-proxy/caddy/Caddyfile, and run by ~/kokli-proxy/docker-compose.yml.
+#  {$KOKLI_DOMAIN} is PLATFORM_DOMAIN from ~/kokli/.env.local (kokli.in),
+#  written into ~/kokli-proxy/.env by bootstrap.
+#
+#  CERTIFICATES
+#  ------------
+#    kokli.in, www.kokli.in   ordinary certificates, obtained at start-up
+#    <clinic>.kokli.in        one per clinic, ON DEMAND: obtained during the
+#                             first visit's handshake, after the app says the
+#                             name belongs to a clinic (app/api/tls/ask). That
+#                             first visit waits a few seconds; every later one
+#                             does not.
+#
+#  Not a *.kokli.in wildcard: Let's Encrypt issues those only through a DNS
+#  challenge, which needs a DNS API token on this server and a Caddy build with
+#  the DNS provider's module. Per-name certificates need only ports 80 and 443.
+#  Let's Encrypt allows 50 new certificates a week per domain; renewals do not
+#  count against it.
+#
+#  DNS: an A record for kokli.in and one for *.kokli.in, both to this server.
+#  No AAAA record: through Docker every IPv6 visitor arrives from one internal
+#  address and would share one sign-in throttle (lib/clientIp.js).
+#
+#  Change it, then on the server:
+#    bash ~/kokli-src/deploy/server/bootstrap.sh     (installs, checks, reloads)
+# =============================================================================
+
+{
+	# The gate for on-demand certificates. Required: without it anybody could
+	# point a name at this server and have Caddy ask Let's Encrypt for it.
+	on_demand_tls {
+		ask http://kokli:3000/api/tls/ask
+	}
+}
+
+# Everything a request to the app needs, whichever name it arrived on.
+(kokli_app) {
+	# The certificate gate is for Caddy alone, over the Docker network.
+	respond /api/tls/* 404
+
+	# The largest upload in the app is a clinic logo; nothing legitimate is
+	# bigger than this.
+	request_body {
+		max_size 2MB
+	}
+
+	reverse_proxy kokli:3000 {
+		# lib/clientIp.js believes X-Real-IP first, and the sign-in throttle
+		# counts attempts per address. Caddy passes a client-sent X-Real-IP
+		# through untouched, so it is written over with the real TCP peer.
+		# (X-Forwarded-For needs nothing: Caddy ignores the client's and sets
+		# its own.)
+		header_up X-Real-IP {remote_host}
+
+		# Video calls signal over a WebSocket (Socket.IO). A config reload
+		# would otherwise cut every call in progress at once; this lets them
+		# run on for up to five minutes, and Socket.IO reconnects after.
+		stream_close_delay 5m
+	}
+	# No `encode`: Next.js compresses its own responses, and compressing here
+	# as well could hold back the pages Next streams in pieces.
+}
+
+{$KOKLI_DOMAIN} {
+	import kokli_app
+}
+
+# One address for the platform: www goes to the bare domain.
+www.{$KOKLI_DOMAIN} {
+	redir https://{$KOKLI_DOMAIN}{uri} permanent
+}
+
+# Every other name: a clinic's subdomain, if the app says so.
+https:// {
+	tls {
+		on_demand
+	}
+	import kokli_app
+}
+
+# Plain HTTP for any name goes to HTTPS. (Let's Encrypt's HTTP challenge is
+# answered by Caddy itself before this.) The session cookie is Secure, and the
+# camera and microphone for video calls work only over HTTPS.
+http:// {
+	redir https://{host}{uri} permanent
+}

@@ -1,0 +1,66 @@
+# =============================================================================
+#  Kokli — the reverse proxy (Caddy), as its own Compose project
+# =============================================================================
+#  Lives on the server in ~/kokli-proxy, beside ~/kokli (the app) and
+#  ~/kokli-db (MySQL). Installed and started by deploy/server/bootstrap.sh with
+#  KOKLI_PROXY=caddy; see DEPLOYMENT.md §10.
+#
+#    cd ~/kokli-proxy && docker compose up -d
+#
+#  It is the only container that publishes a port. It reaches the app by name,
+#  `kokli`, over kokli-network — the app's server override puts the app on that
+#  network and publishes nothing of its own.
+#
+#  WHY THE CERTIFICATES' VOLUME IS EXTERNAL
+#  ----------------------------------------
+#  /data holds every certificate and the Let's Encrypt account. Lost, Caddy
+#  asks for all of them again at once — one per clinic — and Let's Encrypt
+#  allows 50 new certificates a week for kokli.in. External, so that even
+#  `docker compose down -v` typed here leaves it where it is.
+# =============================================================================
+
+name: kokli-proxy
+
+services:
+  caddy:
+    # Caddy 2's current release, refreshed by `docker compose pull`.
+    image: caddy:2
+    container_name: kokli-caddy
+    restart: unless-stopped
+
+    ports:
+      - '80:80'
+      - '443:443'
+      # HTTP/3 runs over UDP.
+      - '443:443/udp'
+
+    # PLATFORM_DOMAIN, copied into ~/kokli-proxy/.env by bootstrap.sh.
+    environment:
+      KOKLI_DOMAIN: ${KOKLI_DOMAIN:?set KOKLI_DOMAIN in ~/kokli-proxy/.env - bootstrap.sh writes it}
+
+    volumes:
+      # The folder, not the file: an editor that saves by replacing the file
+      # would leave a file mount showing Caddy the old one.
+      - ./caddy:/etc/caddy:ro
+      - kokli-caddy-data:/data
+      - kokli-caddy-config:/config
+
+    networks:
+      - kokli-network
+
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+volumes:
+  # Created once by bootstrap.sh. External: see the top of this file.
+  kokli-caddy-data:
+    external: true
+  # Caddy's last-loaded config. Rebuilt from the Caddyfile on every start.
+  kokli-caddy-config:
+
+networks:
+  kokli-network:
+    external: true
