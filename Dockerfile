@@ -16,7 +16,7 @@
 #    build         `next build`, which writes .next
 #    runtime       production dependencies, the build output, and nothing else
 #
-#  BUILD  (Jenkins does this on every push — see the Jenkinsfile)
+#  BUILD  (GitHub Actions does this for every deploy — .github/workflows/deploy.yml)
 #    docker build -t kokli \
 #      --build-arg NEXT_PUBLIC_SITE_URL=https://kokli.in \
 #      --build-arg KOKLI_VERSION=$(git rev-parse --short=12 HEAD) .
@@ -44,10 +44,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 # --------------------------------------------------------------- 2. check ---
-# Lint, inside the build sandbox. Jenkins used to run it in a container of its
-# own, which the Docker Pipeline plugin hands the host's docker.sock and all of
-# Jenkins' home (every job's secrets) — and linting executes code from every
-# dependency. A `docker build` step sees neither.
+# Lint, inside the build sandbox: linting executes code from every dependency,
+# and a `docker build` step sees neither the host's Docker nor any secret.
 FROM deps AS check
 COPY . .
 RUN npx eslint . && touch /tmp/lint-passed
@@ -143,8 +141,9 @@ COPY --from=build /app/config ./config
 COPY --from=build /app/scripts ./scripts
 COPY --from=build /app/database ./database
 
-# Which commit this image is. Jenkins passes it; /api/health reports it, so
-# "what is live right now?" is one curl rather than an archaeology project.
+# Which commit this image is. The Deploy workflow passes it; /api/health
+# reports it, so "what is live right now?" is one curl rather than an
+# archaeology project.
 # Declared this late on purpose: an ARG invalidates every layer after it, and
 # the apt and npm layers above should survive a new commit untouched.
 ARG KOKLI_VERSION=dev

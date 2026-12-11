@@ -11,14 +11,13 @@
 #  it rolls back.
 #
 #  The two networks:
-#    kokli-network    shared with Nginx Proxy Manager, which forwards kokli.in
+#    kokli-network    shared with Caddy (deploy/caddy), which forwards kokli.in
 #                     and *.kokli.in to this container by its name, `kokli`
 #    kokli-internal   shared with kokli-mysql and nothing else
 #
-#  And no published port. The proxy reaches the app over kokli-network, and the
+#  And no published port. Caddy reaches the app over kokli-network, and the
 #  deploy's health checks run inside the container, so nothing needs the host's
-#  port 3000 — on a server other people also use, a port Kokli holds is a port
-#  that can collide with theirs.
+#  port 3000 — and Docker's published ports go around the firewall.
 # =============================================================================
 
 services:

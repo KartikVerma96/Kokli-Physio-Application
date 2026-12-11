@@ -6,10 +6,10 @@
 #  signs in as four different roles over HTTP and asserts that one clinic cannot
 #  reach another's data. A mocked version of that would prove nothing.
 #
-#  Jenkins waits for this workflow's run on a push to main — both jobs — before
-#  it deploys that commit (the Jenkinsfile, stage 3). It asks for it by this
-#  file's name, ci.yml: renaming or moving the file, or no longer running it on
-#  pushes to main, would leave Jenkins waiting for a run that never comes.
+#  The Deploy workflow (deploy.yml) starts when this one succeeds for a push to
+#  main — both jobs — and deploys that commit. It finds this workflow by its
+#  name, CI: renaming it, or no longer running it on pushes to main, would
+#  silently stop every deploy.
 #
 #  WHY THE DEV SERVER AND NOT THE PRODUCTION BUILD
 #  -----------------------------------------------
@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -47,7 +47,7 @@ jobs:
   test:
     name: Full suite
     runs-on: ubuntu-latest
-    # Jenkins waits up to 30 minutes for this run; a hung run must end first.
+    # The deploy waits for this run; a hung one must end, not hold it up.
     timeout-minutes: 20
     # India time, as in production (TZ in the Dockerfile, +05:30 on MySQL). A
     # suite running UTC against UTC agrees with itself, and so can never notice
@@ -68,7 +68,7 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=20
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -161,8 +161,7 @@ jobs:
           npm test 2>&1 | tee /tmp/test.log
 
       # Failing assertions as annotations, so they show on the commit and the run
-      # page for anyone — the raw logs need admin rights to read — and Jenkins's
-      # "GitHub's verdict" stage links straight to them.
+      # page for anyone — the raw logs need admin rights to read.
       - name: Failing assertions
         if: failure()
         run: grep -E '✗' /tmp/test.log | head -30 | sed 's/^ *//; s/^/::error::/' || true

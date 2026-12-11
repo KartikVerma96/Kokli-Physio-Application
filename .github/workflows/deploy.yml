@@ -1,8 +1,7 @@
 # =============================================================================
 #  Deploy — after CI passes on main, build the image and put it live
 # =============================================================================
-#  Kokli's own server (DEPLOYMENT.md §10). Two jobs, the same steps the
-#  Jenkinsfile runs on the shared server:
+#  Kokli's server (DEPLOYMENT.md §7). Two jobs:
 #
 #    image   build the production image on GitHub's runner — never on the
 #            server, which is busy serving patients — then prove it: it boots
@@ -87,7 +86,7 @@ jobs:
       tag: ${{ steps.names.outputs.tag }}
       sha: ${{ steps.names.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.SHA }}
 
@@ -235,7 +234,7 @@ jobs:
       REGISTRY: ghcr.io
     steps:
       # The deploy script and compose files that belong to this commit.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.image.outputs.sha }}
 
@@ -245,7 +244,7 @@ jobs:
           KNOWN_HOSTS: ${{ vars.KOKLI_SSH_KNOWN_HOSTS }}
         run: |
           if [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
-            echo "::error::Set the secret KOKLI_SSH_KEY and the variable KOKLI_SSH_KNOWN_HOSTS (DEPLOYMENT.md §10)."
+            echo "::error::Set the secret KOKLI_SSH_KEY and the variable KOKLI_SSH_KNOWN_HOSTS (DEPLOYMENT.md §7c)."
             exit 1
           fi
           install -d -m 700 ~/.ssh
@@ -356,7 +355,7 @@ jobs:
                "curl -sf --max-time 15 $SITE_URL/api/health" </dev/null | grep -q "$IMAGE_TAG"; then
             echo "$SITE_URL is serving $IMAGE_TAG"
           else
-            echo "::warning::$IMAGE_TAG is live on the server, but $SITE_URL/api/health did not answer with it. What is wrong is in front of the app: DNS, the certificate or Caddy (DEPLOYMENT.md §10)."
+            echo "::warning::$IMAGE_TAG is live on the server, but $SITE_URL/api/health did not answer with it. What is wrong is in front of the app: DNS, the certificate or Caddy (DEPLOYMENT.md §7d)."
           fi
 
       - name: Forget the key

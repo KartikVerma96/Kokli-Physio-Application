@@ -2,8 +2,8 @@
 #  Kokli — the reverse proxy (Caddy), as its own Compose project
 # =============================================================================
 #  Lives on the server in ~/kokli-proxy, beside ~/kokli (the app) and
-#  ~/kokli-db (MySQL). Installed and started by deploy/server/bootstrap.sh with
-#  KOKLI_PROXY=caddy; see DEPLOYMENT.md §10.
+#  ~/kokli-db (MySQL). Installed and started by deploy/server/bootstrap.sh;
+#  see DEPLOYMENT.md §7a and §7d.
 #
 #    cd ~/kokli-proxy && docker compose up -d
 #

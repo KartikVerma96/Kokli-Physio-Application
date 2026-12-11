@@ -2,8 +2,8 @@
 # =============================================================================
 #  Kokli's deploy — runs ON the server
 # =============================================================================
-#  Jenkins (the Jenkinsfile, stage 4) uploads, for every deploy, this file and
-#  the commit's compose files, all named after the run:
+#  The Deploy workflow (.github/workflows/deploy.yml) uploads, for every deploy,
+#  this file and the commit's compose files, all named after the run:
 #
 #      ~/kokli/deploy-<run>.sh             this script
 #      ~/kokli/deploy-<run>.compose.yml    the commit's docker-compose.yml
@@ -15,13 +15,13 @@
 #      bash ~/kokli/deploy-<run>.sh --start <image> <tag> <run> [registry]
 #
 #  --start runs it again DETACHED from the ssh session — its output going to
-#  ~/kokli/deploy-<run>.log — and prints the process id. Jenkins follows that
-#  log until the process ends, then reads its exit code from
-#  ~/kokli/deploy-<run>.result. Detached, because nothing on Jenkins' side —
-#  an abort, a timeout, Jenkins restarting, a dropped connection — may stop a
-#  deploy half-way through a swap. It always runs to its end: live, or rolled
-#  back. And named after the run, so a deploy still running from an aborted
-#  build is never handed the next build's files.
+#  ~/kokli/deploy-<run>.log — and prints the process id. The workflow follows
+#  that log until the process ends, then reads its exit code from
+#  ~/kokli/deploy-<run>.result. Detached, because nothing on GitHub's side —
+#  a cancelled run, a timeout, a dropped connection — may stop a deploy
+#  half-way through a swap. It always runs to its end: live, or rolled back.
+#  And named after the run, so a deploy still running from a cancelled run is
+#  never handed the next run's files.
 #
 #  Its last line, KOKLI-DEPLOYED <image>, is printed only when the new version
 #  is live and healthy. What each step does, and what a failure leaves behind:
@@ -61,7 +61,7 @@ NEW_OVERRIDE="deploy-$RUN.override.yml"
 cd "$K"
 echo "$$" > "deploy-$RUN.pid"
 
-# On the way out, success or failure: the exit code for Jenkins, and the
+# On the way out, success or failure: the exit code for the workflow, and the
 # registry login (only ever for the pull) forgotten. That login lives in a
 # Docker config of Kokli's own, never in this account's ~/.docker, which other
 # people's tools on this server use too.
@@ -113,15 +113,15 @@ PREV="$(sed -n 's/^KOKLI_IMAGE=//p' .env 2>/dev/null || true)"
 echo "live now:  ${PREV:-nothing yet - this is the first deploy}"
 echo "deploying: $NEW"
 
-# Built by Jenkins on this very Docker? Then it is already here.
+# Already here — built on this server by hand (DEPLOYMENT.md §7b), or pulled by
+# an earlier run of the same commit? Then there is nothing to fetch.
 if docker image inspect "$NEW" >/dev/null 2>&1; then
   echo "image is already on this server"
 elif [ -n "$REGISTRY" ]; then
   DOCKER_CONFIG="$K/.docker" docker pull --quiet "$NEW"
 else
-  echo "ERROR: $NEW is not on this server, and there is no registry to fetch it from."
-  echo "       Without a registry, Jenkins and the app must share a machine. Otherwise set"
-  echo "       KOKLI_IMAGE_REPO to a registry path - see WHERE THE IMAGE GOES in the Jenkinsfile."
+  echo "ERROR: $NEW is not on this server, and no registry was given to fetch it from."
+  echo "       The Deploy workflow always passes one (ghcr.io); by hand, build the image here first."
   exit 1
 fi
 NEW_ID="$(docker image inspect -f '{{.Id}}' "$NEW")"
@@ -204,7 +204,7 @@ if [ "$state" != healthy ]; then
   if [ "$state" = unhealthy ]; then
     # The app's own log stays on this server: it can hold patients' details —
     # with SMTP not set up, whole emails, reset links included — and this
-    # output is copied into Jenkins, which other people can read.
+    # output is copied into the GitHub Actions log, which other people can read.
     ( umask 077; docker compose logs --no-color --tail 200 kokli > "deploy-$RUN-app.log" 2>&1 ) || true
     echo "ERROR: $NEW started but did not become healthy within 90 seconds."
     echo "       Its last lines are on the server, in ~/kokli/deploy-$RUN-app.log"
@@ -241,8 +241,8 @@ docker tag "$NEW" "$REPO:latest" || echo "WARNING: could not tag $REPO:latest (t
 # versions more than three deploys old, and builds that never went live — but
 # not an image a newer build has only just made for its own deploy. Only this
 # repository's images are listed, so nothing else on the server is touched,
-# and `image rm` refuses any image a container is still using. The disk is
-# shared: three is what it can spare.
+# and `image rm` refuses any image a container is still using. Three is plenty
+# to go back to, and each one is about a gigabyte.
 { echo "$NEW" >> .deployed && tail -n 20 .deployed > .deployed.tmp && mv .deployed.tmp .deployed; } \
   || echo "WARNING: ~/kokli/.deployed was not updated (the new version is live)"
 keep="$(tail -n 3 .deployed 2>/dev/null || true)"

@@ -1,7 +1,7 @@
 # =============================================================================
 #  Caddy in front of Kokli — TLS, and the way in from the internet
 # =============================================================================
-#  Installed by deploy/server/bootstrap.sh (KOKLI_PROXY=caddy) as
+#  Installed by deploy/server/bootstrap.sh as
 #  ~/kokli-proxy/caddy/Caddyfile, and run by ~/kokli-proxy/docker-compose.yml.
 #  {$KOKLI_DOMAIN} is PLATFORM_DOMAIN from ~/kokli/.env.local (kokli.in),
 #  written into ~/kokli-proxy/.env by bootstrap.
