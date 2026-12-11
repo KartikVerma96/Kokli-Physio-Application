@@ -9,6 +9,7 @@ import Button from '@/components/ui/Button'
 import ThemeToggle from '@/components/layout/ThemeToggle'
 import SignOutButton from '@/components/dashboard/SignOutButton'
 import DashboardNav from '@/components/dashboard/DashboardNav'
+import DashboardSidebar from '@/components/dashboard/DashboardSidebar'
 
 /**
  * ============================================================================
@@ -97,54 +98,37 @@ export default async function DashboardLayout({ children }) {
         {/* ==================================================== the sidebar */}
         {/* Hidden on mobile, where DashboardNav renders a bottom tab bar instead —
             a left sidebar on a phone would eat a third of the screen. */}
-        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-ink-200 bg-white lg:flex dark:border-ink-800 dark:bg-ink-900">
-          <div className="p-5">
-            <Link href="/" className="flex items-center gap-2.5">
-              <span className="grid size-9 place-items-center rounded-xl bg-linear-to-br from-brand-500 to-brand-700 text-[var(--color-brand-fg,#fff)]">
-                <Stethoscope className="size-4.5" aria-hidden="true" />
+        <DashboardSidebar
+          homeHref="/"
+          logo={
+            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-linear-to-br from-brand-500 to-brand-700 text-[var(--color-brand-fg,#fff)]">
+              <Stethoscope className="size-4.5" aria-hidden="true" />
+            </span>
+          }
+          title={site.name}
+          subtitle="Patient portal"
+          navLabel="Dashboard"
+          items={NAV_ITEMS}
+          account={{
+            name: user.name,
+            avatar: user.image ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={user.image} alt="" className="size-9 shrink-0 rounded-full object-cover" />
+            ) : (
+              <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-100 text-xs font-bold text-brand-700 dark:bg-brand-950 dark:text-brand-300">
+                {initials(user.name)}
               </span>
-              <span>
-                <span className="block font-display text-sm font-bold leading-tight">
-                  {site.name}
-                </span>
-                <span className="block text-[10px] text-ink-500">Patient portal</span>
-              </span>
-            </Link>
-          </div>
-
-          <nav className="flex-1 px-3" aria-label="Dashboard">
-            <DashboardNav items={NAV_ITEMS} />
-          </nav>
-
+            ),
+            detail: <p className="truncate text-xs text-ink-500">{user.email}</p>,
+          }}
+        >
           <div className="p-3">
-            <Button href="/book" fullWidth size="sm">
-              <Plus className="size-4" aria-hidden="true" />
-              Book appointment
+            <Button href="/book" fullWidth size="sm" title="Book appointment">
+              <Plus className="size-4 shrink-0" aria-hidden="true" />
+              <span className="sidebar-collapsed:sr-only">Book appointment</span>
             </Button>
           </div>
-
-          {/* ------------------------------------------------- user footer */}
-          <div className="border-t border-ink-100 p-3 dark:border-ink-800">
-            <div className="flex items-center gap-2.5 rounded-xl p-2">
-              {user.image ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={user.image} alt="" className="size-9 rounded-full object-cover" />
-              ) : (
-                <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-100 text-xs font-bold text-brand-700 dark:bg-brand-950 dark:text-brand-300">
-                  {initials(user.name)}
-                </span>
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold">{user.name}</p>
-                <p className="truncate text-xs text-ink-500">{user.email}</p>
-              </div>
-            </div>
-            <div className="mt-1 flex items-center gap-1">
-              <SignOutButton />
-              <ThemeToggle />
-            </div>
-          </div>
-        </aside>
+        </DashboardSidebar>
 
         {/* ================================================== main content */}
         {/* min-w-0 is essential here. Without it, a wide table inside a flex child

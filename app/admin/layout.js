@@ -8,6 +8,7 @@ import { initials } from '@/lib/utils'
 import ThemeToggle from '@/components/layout/ThemeToggle'
 import SignOutButton from '@/components/dashboard/SignOutButton'
 import DashboardNav from '@/components/dashboard/DashboardNav'
+import DashboardSidebar from '@/components/dashboard/DashboardSidebar'
 
 /**
  * ============================================================================
@@ -94,49 +95,34 @@ export default async function AdminLayout({ children }) {
       {/* Same centred shell width as the patient dashboard and the public site. */}
       <div className="shell-page flex">
         {/* ==================================================== the sidebar */}
-        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-ink-200 bg-white lg:flex dark:border-ink-800 dark:bg-ink-900">
-          <div className="p-5">
-            <Link href="/admin" className="flex items-center gap-2.5">
-              <span className="grid size-9 place-items-center rounded-xl bg-linear-to-br from-brand-500 to-brand-700 text-[var(--color-brand-fg,#fff)] shadow-brand">
-                <Stethoscope className="size-4.5" aria-hidden="true" />
-              </span>
-              <span>
-                <span className="block font-display text-sm font-bold leading-tight">
-                  {site.name}
-                </span>
-                <span className="block text-[10px] text-ink-500">Clinic admin</span>
-              </span>
-            </Link>
-          </div>
-
-          <nav className="flex-1 overflow-y-auto px-3" aria-label="Admin">
-            <DashboardNav items={navItems} />
-          </nav>
-
-          <div className="border-t border-ink-100 p-3 dark:border-ink-800">
-            <div className="flex items-center gap-2.5 rounded-xl p-2">
+        <DashboardSidebar
+          homeHref="/admin"
+          logo={
+            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-linear-to-br from-brand-500 to-brand-700 text-[var(--color-brand-fg,#fff)] shadow-brand">
+              <Stethoscope className="size-4.5" aria-hidden="true" />
+            </span>
+          }
+          title={site.name}
+          subtitle="Clinic admin"
+          navLabel="Admin"
+          items={navItems}
+          account={{
+            name: user.name,
+            avatar: (
               <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-100 text-xs font-bold text-brand-700 dark:bg-brand-500/20 dark:text-brand-200">
                 {initials(user.name)}
               </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold">{user.name}</p>
-                <p className="truncate text-[11px] uppercase tracking-wider text-ink-500">
-                  {user.role}
-                </p>
-              </div>
-            </div>
-            <div className="mt-1 flex items-center gap-1">
-              <SignOutButton />
-              <ThemeToggle />
-            </div>
-            <Link
-              href="/"
-              className="mt-1 block rounded-xl px-3 py-2 text-xs font-medium text-ink-500 transition-colors hover:bg-brand-50 dark:hover:bg-brand-500/10"
-            >
-              View public website →
-            </Link>
-          </div>
-        </aside>
+            ),
+            detail: (
+              <p className="truncate text-[11px] uppercase tracking-wider text-ink-500">{user.role}</p>
+            ),
+          }}
+          link={{
+            href: '/',
+            label: 'View public website',
+            className: 'hover:bg-brand-50 dark:hover:bg-brand-500/10',
+          }}
+        />
 
         {/* min-w-0 so wide admin tables scroll inside their own container rather
             than stretching the whole page sideways. */}

@@ -31,6 +31,11 @@
    site on a dark OS. */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* The signed-in sidebar folded to an icon rail: a `.sidebar-collapsed` class on
+   <html>, kept exactly the way `.dark` is — SidebarToggle.js toggles it, and the
+   inline script in app/layout.js puts it back before the first paint. */
+@custom-variant sidebar-collapsed (&:where(.sidebar-collapsed *));
+
 @theme {
   /* ---------------------------------------------------------- brand: teal */
   --color-brand-50:  #f0fdfa;
