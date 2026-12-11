@@ -1,13 +1,10 @@
 import { NextResponse } from 'next/server'
 import { auth } from '@/lib/auth'
 import { getCurrentClinic } from '@/lib/tenant'
-import { queryOne, transaction } from '@/lib/db'
-import {
-  verifySubscriptionSignature,
-  invoiceNumber,
-  gstOn,
-  isBillingDemoMode,
-} from '@/lib/platformBilling'
+import { queryOne } from '@/lib/db'
+import { verifySubscriptionSignature, isBillingDemoMode } from '@/lib/platformBilling'
+import { recordPayment } from '@/lib/subscriptionChanges'
+import { platform } from '@/config/platform'
 import { sendEmailInBackground } from '@/lib/email'
 import { subscriptionReceipt } from '@/lib/emailTemplates'
 
@@ -96,64 +93,48 @@ export async function POST(request) {
     )
   }
 
-  /* ----------------------------------------------------- 3. activate it */
-  // Filled inside the transaction so the receipt below can quote the real
-  // invoice number, and stays null if anything rolled back.
-  let raised = null
-
+  /* ------------------------------------------------- 3. record the payment */
+  // Which plan the clinic is on now, what happens to the one this replaces, and
+  // whether it was already recorded (the webhook may have been first) — all
+  // decided in lib/subscriptionChanges.js, the same way for every caller.
   try {
-    await transaction(async (tx) => {
-      await tx.execute(
-        `UPDATE subscriptions
-            SET status = 'active',
-                trial_ends_at = NULL,
-                grace_ends_at = NULL,
-                current_period_start = NOW(),
-                current_period_end = DATE_ADD(NOW(), INTERVAL 1 ${
-                  subscription.billing_period === 'yearly' ? 'YEAR' : 'MONTH'
-                })
-          WHERE id = ?`,
-        [subscription.id]
-      )
-
-      await tx.execute(`UPDATE clinics SET status = 'active' WHERE id = ?`, [clinic.id])
-
-      /* ------------------------------------------------- the invoice */
-      // Numbered sequentially per year inside the transaction, so two invoices
-      // raised at the same moment cannot collide. The UNIQUE index on
-      // platform_invoices.number is the backstop.
-      const year = new Date().getFullYear()
-      const [[{ n }]] = await tx.execute(
-        `SELECT COUNT(*) AS n FROM platform_invoices WHERE YEAR(created_at) = ?`,
-        [year]
-      )
-
-      const amount = subscription.price_paise
-      const tax = gstOn(amount)
-      raised = { number: invoiceNumber(year, n + 1), amount, tax }
-
-      await tx.execute(
-        `INSERT INTO platform_invoices
-           (clinic_id, subscription_id, number, razorpay_payment_id,
-            amount_paise, tax_paise, status, period_start, period_end, paid_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'paid', CURDATE(),
-                 DATE_ADD(CURDATE(), INTERVAL 1 ${
-                   subscription.billing_period === 'yearly' ? 'YEAR' : 'MONTH'
-                 }), NOW())`,
-        [clinic.id, subscription.id, raised.number, paymentId, amount, tax]
-      )
+    const result = await recordPayment({
+      subscriptionId: subscription.id,
+      paymentId,
+      source: 'verify',
     })
 
+    if (result.outcome === 'duplicate') {
+      return NextResponse.json({ ok: true, alreadyActive: true })
+    }
+
+    if (result.outcome === 'orphan') {
+      // Paid on a checkout that another, already PAID plan had replaced. It is
+      // cancelled at Razorpay and reported to you for a refund.
+      return NextResponse.json(
+        {
+          error:
+            'That checkout had already been closed, so this payment was not applied and the ' +
+            `subscription has been stopped. Email ${platform.supportEmail} and we will refund it.`,
+        },
+        { status: 409 }
+      )
+    }
+
+    if (result.outcome !== 'activated' && result.outcome !== 'renewed') {
+      throw new Error(`recordPayment returned ${result.outcome}`)
+    }
+
     // The receipt, after the commit and without blocking the response.
-    if (raised && session.user.email) {
+    if (session.user.email) {
       sendEmailInBackground({
         to: session.user.email,
         ...subscriptionReceipt({
           clinic,
           planName: subscription.plan_name,
-          amountPaise: raised.amount,
-          taxPaise: raised.tax,
-          invoiceNumber: raised.number,
+          amountPaise: result.invoice.amount,
+          taxPaise: result.invoice.tax,
+          invoiceNumber: result.invoice.number,
           periodEnd: null,
         }),
       })

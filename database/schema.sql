@@ -486,7 +486,10 @@ CREATE TABLE subscriptions (
   clinic_id         INT UNSIGNED NOT NULL,
   plan_id           INT UNSIGNED NOT NULL,
 
-  status            ENUM('trialing', 'active', 'past_due', 'cancelled', 'expired')
+  -- 'pending' is a checkout that has been opened and not yet paid for. It is
+  -- not live (see active_clinic_key below), so the plan a clinic is on stays in
+  -- force until the new one is actually paid — see lib/subscriptionChanges.js.
+  status            ENUM('trialing', 'active', 'past_due', 'cancelled', 'expired', 'pending')
                     NOT NULL DEFAULT 'trialing',
 
   -- Razorpay's own identifiers. NULL during a trial, because nothing has been

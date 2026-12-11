@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server'
 import { query, queryOne, transaction } from '@/lib/db'
 import { verifyPlatformWebhook, invoiceNumber, gstOn } from '@/lib/platformBilling'
+import { recordPayment } from '@/lib/subscriptionChanges'
+import { reportError } from '@/lib/errorLog'
 import { platform } from '@/config/platform'
 import { sendEmailInBackground } from '@/lib/email'
 import { subscriptionReceipt, subscriptionPaymentFailed } from '@/lib/emailTemplates'
@@ -23,8 +25,8 @@ import { subscriptionReceipt, subscriptionPaymentFailed } from '@/lib/emailTempl
  *
  *  Register it once: Razorpay Dashboard → Settings → Webhooks →
  *  https://yourdomain.com/api/billing/webhook, subscribing to
- *  subscription.charged, subscription.halted, subscription.cancelled and
- *  subscription.completed.
+ *  subscription.charged, subscription.pending, subscription.halted,
+ *  subscription.cancelled and subscription.completed.
  *
  *  IDEMPOTENCY IS NOT OPTIONAL
  *  ---------------------------
@@ -110,90 +112,57 @@ async function handleCharged(event) {
     // Usually means the webhook is pointed at the wrong environment — test keys
     // hitting production, or the reverse. Worth logging loudly.
     console.warn('[billing/webhook] charge for an unknown subscription')
+    // Money was taken on a subscription we hold no row for — for instance a
+    // checkout from before migration 010 that was let go of. It cannot be
+    // applied to anything, so somebody has to look, and maybe refund it.
+    const payment = event.payload?.payment?.entity
+    if (payment?.id) {
+      await reportError({
+        error: new Error(
+          `CHECK FOR A REFUND: payment ${payment.id} of ${payment.amount ?? '?'} paise was charged on ` +
+            `subscription ${event.payload?.subscription?.entity?.id}, which no clinic here has. ` +
+            'If it belongs to this platform, refund it at Razorpay.'
+        ),
+        route: 'billing:webhook',
+      })
+    }
     return
   }
 
   const payment = event.payload?.payment?.entity
-  const paymentId = payment?.id ?? null
-
-  // Idempotency: if this exact payment already produced an invoice, stop.
-  if (paymentId) {
-    const seen = await queryOne(
-      'SELECT id FROM platform_invoices WHERE razorpay_payment_id = ?',
-      [paymentId]
-    )
-    if (seen) return
-  }
-
   const entity = event.payload.subscription.entity
-  const periodEnd = entity.current_end
-    ? new Date(entity.current_end * 1000)
-    : new Date(Date.now() + 30 * 86_400_000)
+  const periodEnd = entity.current_end ? new Date(entity.current_end * 1000) : null
 
-  await transaction(async (tx) => {
-    await tx.execute(
-      `UPDATE subscriptions
-          SET status = 'active',
-              trial_ends_at = NULL,
-              grace_ends_at = NULL,
-              current_period_start = NOW(),
-              current_period_end = ?
-        WHERE id = ?`,
-      [periodEnd, subscription.id]
-    )
-
-    // A clinic that had lapsed comes straight back to life. Note this does NOT
-    // touch 'suspended' — a clinic you switched off by hand stays off until you
-    // switch it back on, whatever they pay.
-    await tx.execute(
-      `UPDATE clinics SET status = 'active'
-        WHERE id = ? AND status IN ('trialing', 'past_due', 'read_only')`,
-      [subscription.clinic_id]
-    )
-
-    const year = new Date().getFullYear()
-    const [[{ n }]] = await tx.execute(
-      'SELECT COUNT(*) AS n FROM platform_invoices WHERE YEAR(created_at) = ?',
-      [year]
-    )
-
-    const amount = payment?.amount ?? subscription.price_paise
-    await tx.execute(
-      `INSERT INTO platform_invoices
-         (clinic_id, subscription_id, number, razorpay_payment_id,
-          amount_paise, tax_paise, status, period_start, period_end, paid_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'paid', CURDATE(), ?, NOW())`,
-      [
-        subscription.clinic_id,
-        subscription.id,
-        invoiceNumber(year, n + 1),
-        paymentId,
-        amount,
-        gstOn(amount),
-        periodEnd,
-      ]
-    )
+  // First payment of a checkout, a renewal, one already recorded by
+  // /api/billing/verify, or a charge on a plan that was replaced — all decided
+  // in lib/subscriptionChanges.js, the same way verify decides them.
+  const result = await recordPayment({
+    subscriptionId: subscription.id,
+    paymentId: payment?.id ?? null,
+    amountPaise: payment?.amount ?? null,
+    periodEnd,
+    source: 'webhook',
   })
 
-  console.log(`[billing/webhook] ${subscription.clinic_slug} charged and renewed`)
+  if (result.outcome !== 'activated' && result.outcome !== 'renewed') {
+    console.log(`[billing/webhook] ${subscription.clinic_slug}: charge ${result.outcome}`)
+    return
+  }
+
+  console.log(`[billing/webhook] ${subscription.clinic_slug} charged (${result.outcome})`)
 
   // The receipt. Sent after the transaction, so it can only describe something
   // that really happened.
   if (subscription.owner_email) {
-    const amount = payment?.amount ?? subscription.price_paise
-    const [invoice] = await query(
-      'SELECT number FROM platform_invoices WHERE subscription_id = ? ORDER BY id DESC LIMIT 1',
-      [subscription.id]
-    )
     sendEmailInBackground({
       to: subscription.owner_email,
       ...subscriptionReceipt({
         clinic: { name: subscription.clinic_name, slug: subscription.clinic_slug },
         planName: subscription.plan_name,
-        amountPaise: amount,
-        taxPaise: gstOn(amount),
-        invoiceNumber: invoice?.number ?? '—',
-        periodEnd,
+        amountPaise: result.invoice.amount,
+        taxPaise: result.invoice.tax,
+        invoiceNumber: result.invoice.number,
+        periodEnd: periodEnd ?? null,
       }),
     })
   }
@@ -207,51 +176,95 @@ async function handleFailed(event) {
   const subscription = await findSubscription(event)
   if (!subscription) return
 
-  /**
-   * past_due, not read_only. The clinic keeps working through the grace period.
-   *
-   * A halted mandate is usually an expired card or a bank's fraud check, not a
-   * decision to leave — and cutting off a clinic's bookings the same morning
-   * harms their patients, not just them. `grace_ends_at` is stamped once so the
-   * countdown is a fixed date rather than sliding forward on every retry.
-   */
-  await query(
-    `UPDATE subscriptions
-        SET status = 'past_due',
-            grace_ends_at = COALESCE(grace_ends_at, DATE_ADD(NOW(), INTERVAL ? DAY))
-      WHERE id = ?`,
-    [platform.graceDays, subscription.id]
-  )
-
-  await query(
-    `UPDATE clinics SET status = 'past_due' WHERE id = ? AND status = 'active'`,
-    [subscription.clinic_id]
-  )
-
   const payment = event.payload?.payment?.entity
+  const eventAt = Number(event.created_at) || null
   const year = new Date().getFullYear()
-  const [{ n }] = await query(
-    'SELECT COUNT(*) AS n FROM platform_invoices WHERE YEAR(created_at) = ?',
-    [year]
-  )
 
-  // Recorded as a failed invoice rather than silently dropped, so the clinic can
-  // see what happened on their billing page and you can see it in your ledger.
-  await query(
-    `INSERT INTO platform_invoices
-       (clinic_id, subscription_id, number, razorpay_payment_id,
-        amount_paise, tax_paise, status, failure_reason)
-     VALUES (?, ?, ?, ?, ?, ?, 'failed', ?)`,
-    [
-      subscription.clinic_id,
-      subscription.id,
-      invoiceNumber(year, n + 1),
-      payment?.id ?? null,
-      subscription.price_paise,
-      gstOn(subscription.price_paise),
-      String(payment?.error_description || 'The recurring payment could not be collected').slice(0, 500),
-    ]
-  )
+  /**
+   * Once per lapse, not once per event.
+   *
+   * One failed charge arrives as subscription.pending (Razorpay is retrying)
+   * and later subscription.halted (it gave up), and either may be delivered
+   * twice, or together. Each used to raise its own failed invoice and its own
+   * "payment failed" email. Now the first one since the current paid period
+   * began does that, and the rest only keep the status right. Deciding by
+   * "already past_due" instead would skip the email altogether whenever the
+   * nightly sweep had marked the clinic past due before the webhook came.
+   */
+  const firstNotice = await transaction(async (tx) => {
+    // Locked first, so a delivery that waits here then reads what the other
+    // one committed (the reads below are the transaction's first plain reads).
+    const [[row]] = await tx.execute('SELECT status FROM subscriptions WHERE id = ? FOR UPDATE', [subscription.id])
+
+    // Only the plan the clinic is on can fail to renew. A replaced plan or an
+    // unfinished checkout has nothing to tell them.
+    if (!row || !['active', 'past_due'].includes(row.status)) return false
+
+    // A failure from BEFORE the current paid period — a late delivery of one
+    // that a later successful charge already put right — changes nothing.
+    if (eventAt) {
+      const [[stale]] = await tx.execute(
+        'SELECT id FROM subscriptions WHERE id = ? AND current_period_start > FROM_UNIXTIME(?)',
+        [subscription.id, eventAt]
+      )
+      if (stale) return false
+    }
+
+    /**
+     * past_due, not read_only. The clinic keeps working through the grace period.
+     *
+     * A halted mandate is usually an expired card or a bank's fraud check, not a
+     * decision to leave — and cutting off a clinic's bookings the same morning
+     * harms their patients, not just them. `grace_ends_at` is stamped once so the
+     * countdown is a fixed date rather than sliding forward on every retry.
+     */
+    await tx.execute(
+      `UPDATE subscriptions
+          SET status = 'past_due',
+              grace_ends_at = COALESCE(grace_ends_at, DATE_ADD(NOW(), INTERVAL ? DAY))
+        WHERE id = ?`,
+      [platform.graceDays, subscription.id]
+    )
+    await tx.execute(
+      `UPDATE clinics SET status = 'past_due' WHERE id = ? AND status = 'active'`,
+      [subscription.clinic_id]
+    )
+
+    const [[told]] = await tx.execute(
+      `SELECT i.id FROM platform_invoices i
+         JOIN subscriptions s ON s.id = i.subscription_id
+        WHERE s.id = ? AND i.status = 'failed'
+          AND i.created_at >= COALESCE(s.current_period_start, s.created_at)
+        LIMIT 1`,
+      [subscription.id]
+    )
+    if (told) return false
+
+    // Recorded as a failed invoice rather than silently dropped, so the clinic can
+    // see what happened on their billing page and you can see it in your ledger.
+    const [[{ n }]] = await tx.execute(
+      'SELECT COUNT(*) AS n FROM platform_invoices WHERE YEAR(created_at) = ?',
+      [year]
+    )
+    await tx.execute(
+      `INSERT INTO platform_invoices
+         (clinic_id, subscription_id, number, razorpay_payment_id,
+          amount_paise, tax_paise, status, failure_reason)
+       VALUES (?, ?, ?, ?, ?, ?, 'failed', ?)`,
+      [
+        subscription.clinic_id,
+        subscription.id,
+        invoiceNumber(year, n + 1),
+        payment?.id ?? null,
+        subscription.price_paise,
+        gstOn(subscription.price_paise),
+        String(payment?.error_description || 'The recurring payment could not be collected').slice(0, 500),
+      ]
+    )
+    return true
+  })
+
+  if (!firstNotice) return
 
   console.warn(`[billing/webhook] ${subscription.clinic_slug} payment failed — grace period started`)
 
@@ -282,10 +295,17 @@ async function handleCancelled(event) {
   const subscription = await findSubscription(event)
   if (!subscription) return
 
+  // Only the plan in force. A subscription we replaced or let go of ourselves
+  // (lib/subscriptionChanges.js) is reported cancelled too — and its old
+  // period end, already past, would otherwise make the clinic read-only.
+  if (!['active', 'past_due'].includes(subscription.status)) return
+
   await query(
     `UPDATE subscriptions
-        SET status = 'cancelled', cancelled_at = NOW(), cancelled_by = 'clinic',
-            cancel_reason = 'Cancelled at Razorpay'
+        SET status = 'cancelled',
+            cancelled_at = COALESCE(cancelled_at, NOW()),
+            cancelled_by = COALESCE(cancelled_by, 'clinic'),
+            cancel_reason = COALESCE(cancel_reason, 'Cancelled at Razorpay')
       WHERE id = ?`,
     [subscription.id]
   )

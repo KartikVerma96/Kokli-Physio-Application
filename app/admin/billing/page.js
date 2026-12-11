@@ -110,6 +110,10 @@ export default async function BillingPage() {
               above is counting trial days down. See /api/billing/subscribe. */}
           {subscription?.status === 'trialing' &&
             ' Choosing a plan ends your free trial — your first paid month starts that day.'}
+          {/* Same reason, for a plan change: the new subscription charges in
+              full at checkout, and the old one is cancelled once it is paid. */}
+          {['active', 'past_due'].includes(subscription?.status) &&
+            ' Switching starts the new plan that day at its full price and ends your current one. Days left on it are not refunded.'}
         </p>
 
         <PlanChooser
