@@ -105,6 +105,11 @@ export default async function BillingPage() {
         </h2>
         <p className="mt-1 text-sm text-ink-500 dark:text-ink-400">
           Month to month. No contract, and we never take a commission on your patient bookings.
+          {/* Said here, before the click: Razorpay's checkout charges the first
+              month at once ("₹1,299 will be charged now"), and the status card
+              above is counting trial days down. See /api/billing/subscribe. */}
+          {subscription?.status === 'trialing' &&
+            ' Choosing a plan ends your free trial — your first paid month starts that day.'}
         </p>
 
         <PlanChooser

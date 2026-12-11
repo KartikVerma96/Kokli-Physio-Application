@@ -137,8 +137,19 @@ export async function POST(request) {
           rzpSubscription.id,
           plan.price_paise,
           plan.billing_period,
-          // Any trial they had left is preserved rather than forfeited for
-          // upgrading early — punishing someone for paying sooner is backwards.
+          // Kept only until the checkout is finished, so an abandoned checkout
+          // leaves the trial exactly as it was. Once it is paid the trial ends:
+          // the Razorpay subscription has no start_at, so Razorpay charges the
+          // first month at checkout, and /api/billing/verify (or the first charge
+          // webhook) clears trial_ends_at and starts the paid month that day.
+          // The billing page says so above the plans.
+          //
+          // Keeping the unused days instead would mean start_at = the trial's
+          // end, and a mandate that sits authorised at Razorpay for weeks. Then
+          // choosing again, cancelling, extending the trial, or a browser that
+          // dies after checkout must each cancel that mandate THERE too, or it
+          // charges anyway; and the gap between the trial ending and the charge
+          // webhook must not read as a failed payment. Not worth it before launch.
           clinic.trial_ends_at,
           clinic.current_period_end,
         ]

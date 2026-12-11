@@ -192,6 +192,13 @@ const owner = makeSession()
   check(dash.includes('/admin/settings/team'), 'the sidebar links to Team')
   check(dash.includes('/admin/billing'), 'the sidebar links to Subscription')
   check(dash.includes('/admin/settings/payments'), 'the sidebar links to Payment keys')
+
+  // Razorpay's checkout charges the first month at once, under a status card
+  // counting trial days down. The page has to say what choosing a plan does
+  // before anyone clicks it.
+  const billing = await (await owner.req(CLINIC, '/admin/billing')).text()
+  check(billing.includes('Choosing a plan ends your free trial'),
+    'on a trial, the billing page says choosing a plan ends it')
 }
 
 /* ========================================================================== */
