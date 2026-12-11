@@ -6,7 +6,7 @@ import { slugFromHost } from '@/lib/tenant'
  * ============================================================================
  *  MAY CADDY GET A CERTIFICATE FOR THIS NAME?  →  GET /api/tls/ask?domain=…
  * ============================================================================
- *  On Kokli's server (DEPLOYMENT.md §10) Caddy terminates TLS. kokli.in and
+ *  On Kokli's server (DEPLOYMENT.md §7d) Caddy terminates TLS. kokli.in and
  *  www.kokli.in have ordinary certificates. Every clinic's subdomain gets its
  *  own, ON DEMAND: the first time a browser asks for aarogya.kokli.in, Caddy
  *  holds that handshake, asks this route, and on a 2xx obtains a certificate

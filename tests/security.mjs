@@ -290,7 +290,7 @@ console.log('\nIMPOSSIBLE BOOKINGS')
 console.log('\nCERTIFICATES ONLY FOR NAMES WE SERVE')
 /* ========================================================================== */
 // Caddy asks /api/tls/ask before it requests a certificate for a clinic's
-// subdomain (DEPLOYMENT.md §10). A yes for any name would let anybody point a
+// subdomain (DEPLOYMENT.md §7d). A yes for any name would let anybody point a
 // domain at the server and burn through Let's Encrypt's limits for kokli.in.
 {
   const root = (process.env.PLATFORM_DOMAIN || 'localhost').toLowerCase()

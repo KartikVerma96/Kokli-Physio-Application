@@ -8,7 +8,7 @@ import { pool } from '@/lib/db'
  *  you actually serving?" Three things ask it:
  *
  *    * Docker's HEALTHCHECK, every 30 seconds, for as long as the container runs
- *    * the Jenkins deploy, right after it swaps the container — a "no" there
+ *    * the deploy (deploy.sh), right after it swaps the container — a "no" there
  *      puts the previous version back automatically
  *    * you, with `curl https://kokli.in/api/health`, to see which commit is live
  *
@@ -36,7 +36,7 @@ export const dynamic = 'force-dynamic'
 const DB_TIMEOUT_MS = 3000
 
 export async function GET() {
-  // Baked into the image by the Dockerfile from the commit Jenkins built.
+  // Baked into the image by the Dockerfile from the commit it was built from.
   const version = process.env.KOKLI_VERSION || 'dev'
   const headers = { 'cache-control': 'no-store' }
 

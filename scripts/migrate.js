@@ -14,7 +14,7 @@
  *
  *  ON THE SERVER, EVERY DEPLOY RUNS THIS — before the new code goes live
  *  ---------------------------------------------------------------------
- *  The Jenkins deploy takes a backup, then runs this script from the NEW image
+ *  The deploy takes a backup, then runs this script from the NEW image
  *  while the OLD container is still serving, and only then swaps (DEPLOYMENT.md
  *  §7e). So for a while the old code runs against the new schema, and the rule
  *  for every migration follows from that:
@@ -134,8 +134,9 @@ const STRICT = process.argv.includes('--strict')
  * MySQL quotes the offending VALUE in some errors — "Duplicate entry '<value>'
  * for key …", "Incorrect date value: '<value>' for column …" — and on a live
  * database that value is a patient's name, phone or note. The deploy's output
- * goes into Jenkins, which other people read, so the value never leaves this
- * process: the key or column name stays, everything between the quotes goes.
+ * goes into the GitHub Actions log, which other people read, so the value
+ * never leaves this process: the key or column name stays, everything between
+ * the quotes goes.
  * Greedy on purpose: MySQL does not escape a quote inside the value.
  */
 function maskValues(message) {

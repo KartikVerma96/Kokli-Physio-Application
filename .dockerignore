@@ -24,7 +24,6 @@ out
 # a layer that did not change.
 tests
 *.md
-Jenkinsfile
 # Server set-up files (bootstrap, the database stack): used on the server, never in the image.
 deploy/
 Dockerfile
