@@ -4,7 +4,8 @@ import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 import { requireClinicAdmin, guardFailure } from '@/lib/guards'
 import { query, queryOne } from '@/lib/db'
-import { cancelPlatformSubscription, isBillingDemoMode } from '@/lib/platformBilling'
+import { cancelPlatformSubscription, endPlatformSubscription, isBillingDemoMode } from '@/lib/platformBilling'
+import { clearCheckouts } from '@/lib/subscriptionChanges'
 import { sendEmailInBackground } from '@/lib/email'
 import { subscriptionCancelled, clinicCancelledForPlatform } from '@/lib/emailTemplates'
 import { formatDateLong } from '@/lib/utils'
@@ -119,10 +120,15 @@ export async function cancelSubscription(input) {
             p.name AS plan_name
        FROM subscriptions s
        LEFT JOIN plans p ON p.id = s.plan_id
-      WHERE s.clinic_id = ?
-      ORDER BY s.id DESC LIMIT 1`,
+      WHERE s.clinic_id = ? AND s.status <> 'pending'
+      ORDER BY s.status IN ('trialing', 'active', 'past_due') DESC, s.id DESC
+      LIMIT 1`,
     [clinic.id]
   )
+  // The LIVE plan first, whatever its id: a checkout the clinic closed is a
+  // newer 'cancelled' row, and picking it would answer "already cancelled"
+  // while the real plan went on charging. ('pending' is a checkout not yet
+  // paid for, never the plan; those are dealt with below.)
 
   if (!subscription) {
     return { ok: false, error: 'There is no subscription to cancel.' }
@@ -143,11 +149,44 @@ export async function cancelSubscription(input) {
     }
   }
 
+  /* ------------------------------------------- unfinished checkouts first */
   /**
-   * A clinic still ON TRIAL has nothing to cancel at Razorpay — no mandate was
-   * ever authorised. Ending immediately is the honest behaviour there: there is no
-   * paid period to run out, and pretending otherwise would leave them "active"
-   * with a trial date in the past.
+   * A checkout left open in another tab — or one paid for while nobody told us
+   * (the browser died, no webhook) — must not be able to charge after the
+   * clinic has cancelled. Settled first: if one turns out to have been paid,
+   * the clinic is on THAT plan now, and the cancellation has to be about it.
+   */
+  let checkouts
+  try {
+    checkouts = await clearCheckouts(clinic.id, 'Clinic cancelled')
+  } catch (error) {
+    await reportError({ error, route: '/admin/billing#cancel-checkouts', clinicId: clinic.id })
+    return {
+      ok: false,
+      error:
+        'We could not reach the payment provider just now, so nothing has changed. ' +
+        `Please try again in a minute — or email ${platform.supportEmail} and we will do it for you.`,
+    }
+  }
+  if (checkouts === 'paid') {
+    return {
+      ok: false,
+      error:
+        'A payment you made earlier has just been recorded, so your plan has changed. ' +
+        'Refresh the page, and cancel again if you still want to.',
+    }
+  }
+  if (checkouts === 'processing') {
+    return {
+      ok: false,
+      error: 'A payment you started is still being processed. Please try again in a few minutes.',
+    }
+  }
+
+  /**
+   * A clinic still ON TRIAL ends immediately: there is no paid period to run
+   * out, and pretending otherwise would leave them "active" with a trial date
+   * in the past. Any checkout it opened was dealt with just above.
    */
   const onTrial = subscription.status === 'trialing'
 
@@ -160,9 +199,15 @@ export async function cancelSubscription(input) {
    * a clinic who believes they have cancelled and a mandate that will charge them
    * again next month. That is the single worst outcome available in this function.
    */
-  if (!onTrial && subscription.razorpay_subscription_id && !isBillingDemoMode()) {
+  if (subscription.razorpay_subscription_id && !isBillingDemoMode()) {
     try {
-      await cancelPlatformSubscription(subscription.razorpay_subscription_id, true)
+      if (onTrial) {
+        // A paid plan whose trial the platform extended keeps its mandate, and
+        // it would charge at the end of the trial. Ending now matches the row.
+        await endPlatformSubscription(subscription.razorpay_subscription_id)
+      } else {
+        await cancelPlatformSubscription(subscription.razorpay_subscription_id, true)
+      }
     } catch (error) {
       await reportError({ error, route: '/admin/billing#cancel', clinicId: clinic.id })
       return {

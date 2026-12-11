@@ -86,7 +86,7 @@ async function teardown() {
     const id = rows[0].id
     for (const t of ['consultation_notes', 'payments', 'reviews', 'appointments',
                      'availability_rules', 'time_off', 'services', 'platform_invoices',
-                     'subscriptions']) {
+                     'subscriptions', 'error_events']) {
       await db.execute(`DELETE FROM ${t} WHERE clinic_id = ?`, [id])
     }
     await db.execute('UPDATE clinics SET owner_user_id = NULL WHERE id = ?', [id])
@@ -192,6 +192,13 @@ const owner = makeSession()
   check(dash.includes('/admin/settings/team'), 'the sidebar links to Team')
   check(dash.includes('/admin/billing'), 'the sidebar links to Subscription')
   check(dash.includes('/admin/settings/payments'), 'the sidebar links to Payment keys')
+
+  // Razorpay's checkout charges the first month at once, under a status card
+  // counting trial days down. The page has to say what choosing a plan does
+  // before anyone clicks it.
+  const billing = await (await owner.req(CLINIC, '/admin/billing')).text()
+  check(billing.includes('Choosing a plan ends your free trial'),
+    'on a trial, the billing page says choosing a plan ends it')
 }
 
 /* ========================================================================== */
@@ -246,12 +253,20 @@ let subscribeData
   check(!('amount' in (subscribeData.prefill || {})), 'the browser is never told an amount to charge')
 
   // Only ONE live subscription row may exist per clinic — the partial unique
-  // index enforces it, and switching plans must therefore close the old one.
+  // index enforces it. Opening a checkout must not touch it: the checkout is a
+  // 'pending' row, and the trial stays in force until the plan is paid for.
   const [live] = await db.execute(
     `SELECT status FROM subscriptions WHERE clinic_id = ? AND status IN ('trialing','active','past_due')`,
     [clinicId]
   )
   check(live.length === 1, 'exactly one live subscription row remains', `${live.length} found`)
+  check(live[0]?.status === 'trialing', 'and it is still the trial — opening a checkout changes nothing', live[0]?.status)
+
+  const [[checkout]] = await db.execute(
+    'SELECT status FROM subscriptions WHERE clinic_id = ? AND razorpay_subscription_id = ?',
+    [clinicId, subscribeData.subscriptionId]
+  )
+  check(checkout?.status === 'pending', 'the checkout waits as a pending row', checkout?.status)
 }
 
 /* ========================================================================== */
@@ -310,6 +325,12 @@ console.log('\nVERIFYING')
       'SELECT status FROM subscriptions WHERE clinic_id = ? ORDER BY id DESC LIMIT 1', [clinicId]
     )
     check(sub.status === 'active', 'the subscription row is active', sub.status)
+
+    const [[trial]] = await db.execute(
+      'SELECT status, cancel_reason FROM subscriptions WHERE clinic_id = ? ORDER BY id ASC LIMIT 1', [clinicId]
+    )
+    check(trial.status === 'cancelled' && trial.cancel_reason === 'Replaced by a new plan',
+      'and the trial it replaced is closed', `${trial.status} / ${trial.cancel_reason}`)
 
     const [invoices] = await db.execute('SELECT * FROM platform_invoices WHERE clinic_id = ?', [clinicId])
     check(invoices.length === 1, 'exactly one invoice was raised', `${invoices.length}`)
@@ -421,6 +442,88 @@ console.log('\nAUTHORISATION')
     headers: { authorization: 'Bearer wrong-secret' },
   })
   check(wrongSecret.status === 401, 'nor with the wrong secret', `status ${wrongSecret.status}`)
+}
+
+/* ========================================================================== */
+/*  5b. CHANGING PLAN — never two plans charging, never locked out            */
+/* ========================================================================== */
+/**
+ * The bug this section exists for: opening "Change your plan" used to cancel
+ * the PAID subscription in our database at once — a clinic that closed the
+ * payment window was read-only — and never cancelled it at Razorpay, so a
+ * clinic that did pay was charged by both. Demo mode only: each step needs a
+ * confirmed payment.
+ */
+console.log('\nCHANGING PLAN')
+if (liveKeys) {
+  console.log('  ⚠ SKIPPED: needs confirmed payments — run in demo mode to cover it')
+} else {
+  const liveRow = async () => {
+    const [[row]] = await db.execute(
+      `SELECT s.id, s.status, p.code FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+        WHERE s.clinic_id = ? AND s.status IN ('trialing','active','past_due')`,
+      [clinicId]
+    )
+    return row
+  }
+  const invoiceCount = async () => {
+    const [[{ n }]] = await db.execute('SELECT COUNT(*) AS n FROM platform_invoices WHERE clinic_id = ?', [clinicId])
+    return Number(n)
+  }
+  const before = await liveRow()
+  const invoicesBefore = await invoiceCount()
+
+  const billing = (await (await owner.req(CLINIC, '/admin/billing')).text()).replaceAll('<!-- -->', '')
+  check(billing.includes('Switching starts the new plan that day at its full price'),
+    'on a paid plan, the billing page says what switching costs')
+
+  const same = await owner.json(CLINIC, '/api/billing/subscribe', { planCode: before.code })
+  check(same.status === 409, 'the plan they are already on cannot be bought again', `status ${same.status}`)
+
+  // Two checkouts, the first abandoned: opening the second closes the first.
+  const first = await (await owner.json(CLINIC, '/api/billing/subscribe', { planCode: 'starter' })).json()
+  const during = await liveRow()
+  const [[clinicDuring]] = await db.execute('SELECT status FROM clinics WHERE id = ?', [clinicId])
+  check(during.id === before.id && during.status === 'active' && during.code === before.code,
+    'opening a checkout leaves the paid plan exactly as it was', `${during.code} ${during.status}`)
+  check(clinicDuring.status === 'active', 'and the clinic is not locked out', clinicDuring.status)
+
+  const second = await (await owner.json(CLINIC, '/api/billing/subscribe', { planCode: 'starter' })).json()
+  const [[abandoned]] = await db.execute(
+    'SELECT status, cancel_reason FROM subscriptions WHERE razorpay_subscription_id = ?', [first.subscriptionId]
+  )
+  check(abandoned.status === 'cancelled' && abandoned.cancel_reason === 'Replaced by a newer checkout',
+    'a second checkout closes the first, so only one can ever be paid', `${abandoned.status} / ${abandoned.cancel_reason}`)
+
+  const paid = await owner.json(CLINIC, '/api/billing/verify', {
+    razorpay_subscription_id: second.subscriptionId,
+    razorpay_payment_id: second.demoPaymentId,
+    razorpay_signature: 'demo',
+  })
+  check(paid.status === 200, 'paying the new plan is accepted', `status ${paid.status}`)
+
+  const after = await liveRow()
+  const [[old]] = await db.execute('SELECT status, cancel_reason FROM subscriptions WHERE id = ?', [before.id])
+  const [lives] = await db.execute(
+    `SELECT id FROM subscriptions WHERE clinic_id = ? AND status IN ('trialing','active','past_due')`, [clinicId]
+  )
+  check(after.code === 'starter' && after.status === 'active', 'the clinic is now on the new plan', `${after.code} ${after.status}`)
+  check(old.status === 'cancelled' && old.cancel_reason === 'Replaced by a new plan',
+    'and the old one is closed only now, once the new one is paid', `${old.status} / ${old.cancel_reason}`)
+  check(lives.length === 1, 'still exactly one live plan', `${lives.length}`)
+  check(await invoiceCount() === invoicesBefore + 1, 'with one invoice for the new plan', `${await invoiceCount()}`)
+
+  // The abandoned checkout paid after all (a tab left open): it is stopped,
+  // not made a second plan, and nothing is invoiced for it.
+  const late = await owner.json(CLINIC, '/api/billing/verify', {
+    razorpay_subscription_id: first.subscriptionId,
+    razorpay_payment_id: first.demoPaymentId,
+    razorpay_signature: 'demo',
+  })
+  const stillOn = await liveRow()
+  check(late.status === 409, 'a payment on a replaced checkout is refused, for a refund', `status ${late.status}`)
+  check(stillOn.id === after.id && stillOn.code === 'starter', 'and the plan the clinic is on does not move', stillOn.code)
+  check(await invoiceCount() === invoicesBefore + 1, 'and no invoice is raised for it', `${await invoiceCount()}`)
 }
 
 /* ========================================================================== */

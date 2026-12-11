@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { auth } from '@/lib/auth'
 import { getCurrentClinic } from '@/lib/tenant'
-import { query, queryOne, transaction } from '@/lib/db'
+import { query, queryOne } from '@/lib/db'
 import { getPlanByCode } from '@/lib/queries'
 import {
   ensureRazorpayPlan,
@@ -11,6 +11,7 @@ import {
   demoPaymentIdFor,
 } from '@/lib/platformBilling'
 import { platform } from '@/config/platform'
+import { clearCheckouts } from '@/lib/subscriptionChanges'
 
 /**
  * ============================================================================
@@ -64,6 +65,19 @@ export async function POST(request) {
     return NextResponse.json({ error: 'That plan is not available.' }, { status: 404 })
   }
 
+  // Paying for the plan they are already on would replace it with itself and
+  // charge a second full month on top of the one running. The page disables
+  // that button; this is the same rule for a stale tab or a direct request.
+  // (A past_due clinic MAY take its own plan again: that is how it pays with a
+  // different method.)
+  const current = await queryOne(
+    `SELECT plan_id FROM subscriptions WHERE clinic_id = ? AND status = 'active' LIMIT 1`,
+    [clinic.id]
+  )
+  if (current && Number(current.plan_id) === Number(plan.id)) {
+    return NextResponse.json({ error: 'You are already on this plan.' }, { status: 409 })
+  }
+
   try {
     /* -------------------------------------------- 3. the Razorpay plan */
     /**
@@ -98,7 +112,32 @@ export async function POST(request) {
       await query('UPDATE plans SET razorpay_plan_id = ? WHERE id = ?', [razorpayPlanId, plan.id])
     }
 
-    /* ------------------------------------------- 4. the subscription */
+    /* --------------------------------- 4. checkouts opened before this one */
+    /**
+     * Settle them first. One may have been paid while nobody told us — the
+     * browser died after checkout and no webhook came — and then the clinic is
+     * already on that plan and must not be charged for another. The rest are
+     * cancelled at Razorpay, so a checkout window left open in another tab
+     * cannot be paid after this one. See lib/subscriptionChanges.js.
+     */
+    const earlier = await clearCheckouts(clinic.id, 'Replaced by a newer checkout')
+    if (earlier === 'paid') {
+      return NextResponse.json(
+        {
+          error: 'Your earlier payment went through, and that plan is now active. Refresh the page to see it.',
+          alreadyPaid: true,
+        },
+        { status: 409 }
+      )
+    }
+    if (earlier === 'processing') {
+      return NextResponse.json(
+        { error: 'Your last payment is still being processed. Please try again in a few minutes.' },
+        { status: 409 }
+      )
+    }
+
+    /* ------------------------------------------- 5. the subscription */
     const rzpSubscription = await createPlatformSubscription({
       clinic,
       plan,
@@ -106,44 +145,34 @@ export async function POST(request) {
     })
 
     /**
-     * Record it against the clinic BEFORE the mandate is authorised.
+     * Recorded as 'pending': a checkout, not yet a plan.
      *
-     * The row starts as 'trialing' — not 'active' — because nothing has been
-     * charged yet. It only becomes active when the signature is verified
-     * (/api/billing/verify) or the first charge webhook lands. Marking it active
-     * here would grant a paid plan to anyone who opened the checkout and
-     * abandoned it.
+     * Nothing about the clinic changes until it is paid. Its trial keeps
+     * running, or its current plan stays in force; a closed checkout window
+     * costs nothing. When the payment is confirmed (/api/billing/verify, the
+     * charged webhook, or the nightly sweep), recordPayment() makes this row
+     * the live one, closes the one it replaces and cancels that at Razorpay.
+     *
+     * The previous version closed the current row HERE, before any payment: a
+     * paying clinic that opened "Change your plan" and closed it was left on an
+     * unpaid row — read-only — and the old Razorpay subscription, never
+     * cancelled, went on charging beside the new one.
+     *
+     * Paying ends a trial: there is no start_at, so Razorpay charges the first
+     * month at checkout and the paid month starts that day. The billing page
+     * says so above the plans. Keeping the unused days instead would mean
+     * start_at = the trial's end and a mandate authorised at Razorpay for weeks;
+     * choosing again, cancelling, extending the trial, or a browser that dies
+     * after checkout would each have to cancel it THERE too, and the gap between
+     * the trial ending and the charge webhook must not read as a failed payment.
+     * Not worth it before launch.
      */
-    await transaction(async (tx) => {
-      // Close whatever they were on. The partial-unique index on
-      // subscriptions.active_clinic_key permits only ONE live row per clinic, so
-      // this is required, not tidiness — without it the insert below fails.
-      await tx.execute(
-        `UPDATE subscriptions
-            SET status = 'cancelled', cancelled_at = NOW(), cancelled_by = 'clinic',
-                cancel_reason = 'Replaced by a new subscription'
-          WHERE clinic_id = ? AND status IN ('trialing', 'active', 'past_due')`,
-        [clinic.id]
-      )
-
-      await tx.execute(
-        `INSERT INTO subscriptions
-           (clinic_id, plan_id, status, razorpay_subscription_id, price_paise,
-            billing_period, trial_ends_at, current_period_start, current_period_end)
-         VALUES (?, ?, 'trialing', ?, ?, ?, ?, NOW(), ?)`,
-        [
-          clinic.id,
-          plan.id,
-          rzpSubscription.id,
-          plan.price_paise,
-          plan.billing_period,
-          // Any trial they had left is preserved rather than forfeited for
-          // upgrading early — punishing someone for paying sooner is backwards.
-          clinic.trial_ends_at,
-          clinic.current_period_end,
-        ]
-      )
-    })
+    await query(
+      `INSERT INTO subscriptions
+         (clinic_id, plan_id, status, razorpay_subscription_id, price_paise, billing_period)
+       VALUES (?, ?, 'pending', ?, ?, ?)`,
+      [clinic.id, plan.id, rzpSubscription.id, plan.price_paise, plan.billing_period]
+    )
 
     return NextResponse.json({
       ok: true,

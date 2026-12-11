@@ -53,6 +53,9 @@ export default function PlanChooser({ plans, currentPlanCode, isActive }) {
       if (!response.ok) {
         toast.error(data.error || 'Could not start the subscription.')
         setBusyCode(null)
+        // An earlier checkout turned out to be paid: the plan on this page is
+        // out of date, so show the one the clinic is actually on.
+        if (data.alreadyPaid) router.refresh()
         return
       }
 
