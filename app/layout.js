@@ -190,6 +190,11 @@ export default async function RootLayout({ children }) {
                 if (saved === 'dark' || (!saved && prefersDark)) {
                   document.documentElement.classList.add('dark');
                 }
+                // The dashboard sidebar folded to icons, for the same reason:
+                // otherwise it would open wide and snap shut on every page.
+                if (localStorage.getItem('sidebar') === 'collapsed') {
+                  document.documentElement.classList.add('sidebar-collapsed');
+                }
               } catch (e) {}
             `,
           }}

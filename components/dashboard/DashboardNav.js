@@ -43,7 +43,7 @@ import { usePathname } from 'next/navigation'
 import {
   LayoutDashboard, CalendarCheck, Dumbbell, User, CalendarDays, Users, Clock,
   Sparkles, IndianRupee, Star, CreditCard, UserCog, KeyRound, Layers,
-  PhoneCall, ClipboardList, MessageCircle, Palette,
+  PhoneCall, ClipboardList, MessageCircle, Palette, Bug, UserCircle, Download,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -67,6 +67,12 @@ const NAV_ICONS = {
   ClipboardList,
   MessageCircle,
   Palette,
+  // These three were missing, so "Errors", "Your account" and "Your data"
+  // quietly drew the Dashboard icon. Folded to icons, that is three items
+  // nobody can tell apart.
+  Bug,
+  UserCircle,
+  Download,
 }
 
 export default function DashboardNav({ items, variant = 'sidebar', maxTabs = 5 }) {
@@ -158,15 +164,23 @@ export default function DashboardNav({ items, variant = 'sidebar', maxTabs = 5 }
         return (
           <li key={item.href}>
             {heading && (
-              <p className="px-3 pb-1.5 pt-5 text-[10px] font-bold uppercase tracking-wider text-ink-400">
-                {heading}
-              </p>
+              <>
+                <p className="px-3 pb-1.5 pt-5 text-[10px] font-bold uppercase tracking-wider text-ink-400 sidebar-collapsed:sr-only">
+                  {heading}
+                </p>
+                {/* Folded to icons there is no room for the word, so the group
+                    is marked with a rule instead (the word stays for screen
+                    readers, above). */}
+                <hr className="mx-2 my-3 hidden border-ink-100 sidebar-collapsed:block dark:border-ink-800" aria-hidden="true" />
+              </>
             )}
             <Link
               href={item.href}
               aria-current={active ? 'page' : undefined}
+              // Names the icon on hover once the sidebar is folded to icons.
+              title={item.label}
               className={cn(
-                'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors',
+                'flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors sidebar-collapsed:justify-center sidebar-collapsed:px-0',
                 // The current page in solid clinic colour. A pale tint was used
                 // before, which in dark mode was near-black and the same as the
                 // hover — so the sidebar never showed whose clinic this was.
@@ -176,7 +190,7 @@ export default function DashboardNav({ items, variant = 'sidebar', maxTabs = 5 }
               )}
             >
               <ItemIcon className="size-4.5 shrink-0" aria-hidden="true" />
-              {item.label}
+              <span className="sidebar-collapsed:sr-only">{item.label}</span>
             </Link>
           </li>
         )

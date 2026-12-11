@@ -8,6 +8,7 @@ import { initials } from '@/lib/utils'
 import ThemeToggle from '@/components/layout/ThemeToggle'
 import SignOutButton from '@/components/dashboard/SignOutButton'
 import DashboardNav from '@/components/dashboard/DashboardNav'
+import DashboardSidebar from '@/components/dashboard/DashboardSidebar'
 
 /**
  * ============================================================================
@@ -65,47 +66,28 @@ export default async function PlatformLayout({ children }) {
   return (
     <div className="min-h-screen bg-sand-100 dark:bg-ink-950">
       <div className="shell-page flex">
-        <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-ink-200 bg-white lg:flex dark:border-ink-800 dark:bg-ink-900">
-          <div className="p-5">
-            <Link href="/platform" className="flex items-center gap-2.5">
-              <KokliLogo size={36} className="size-9 shrink-0" />
-              <span>
-                <span className="block font-display text-sm font-bold leading-tight">
-                  {platform.name}
-                </span>
-                <span className="block text-[10px] text-ink-500">Platform admin</span>
-              </span>
-            </Link>
-          </div>
-
-          <nav className="flex-1 px-3" aria-label="Platform">
-            <DashboardNav items={NAV_ITEMS} />
-          </nav>
-
-          <div className="border-t border-ink-100 p-3 dark:border-ink-800">
-            <div className="flex items-center gap-2.5 rounded-xl p-2">
+        <DashboardSidebar
+          homeHref="/platform"
+          logo={<KokliLogo size={36} className="size-9 shrink-0" />}
+          title={platform.name}
+          subtitle="Platform admin"
+          navLabel="Platform"
+          items={NAV_ITEMS}
+          account={{
+            name: user.name,
+            avatar: (
               <span className="grid size-9 shrink-0 place-items-center rounded-full bg-ink-900 text-xs font-bold text-white dark:bg-ink-700">
                 {initials(user.name)}
               </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold">{user.name}</p>
-                <p className="truncate text-[11px] uppercase tracking-wider text-ink-500">
-                  Platform
-                </p>
-              </div>
-            </div>
-            <div className="mt-1 flex items-center gap-1">
-              <SignOutButton />
-              <ThemeToggle />
-            </div>
-            <Link
-              href="/"
-              className="mt-1 block rounded-xl px-3 py-2 text-xs font-medium text-ink-500 transition-colors hover:bg-ink-100 dark:hover:bg-ink-800"
-            >
-              View marketing site →
-            </Link>
-          </div>
-        </aside>
+            ),
+            detail: <p className="truncate text-[11px] uppercase tracking-wider text-ink-500">Platform</p>,
+          }}
+          link={{
+            href: '/',
+            label: 'View marketing site',
+            className: 'hover:bg-ink-100 dark:hover:bg-ink-800',
+          }}
+        />
 
         <div className="min-w-0 flex-1">
           <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-ink-200 bg-white/85 px-4 backdrop-blur lg:hidden dark:border-ink-800 dark:bg-ink-900/85">
