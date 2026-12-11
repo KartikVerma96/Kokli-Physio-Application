@@ -1,8 +1,11 @@
-import { redirectIfSignedIn } from '@/lib/guards'
+import { auth } from '@/lib/auth'
+import { accountHome } from '@/lib/guards'
 import { getPublicPlans } from '@/lib/queries'
+import { getClinicBySlug } from '@/lib/tenant'
 import { buildMetadata } from '@/lib/seo'
 import { platform } from '@/config/platform'
 import SignupForm from './SignupForm'
+import SignedInNotice from './SignedInNotice'
 
 /**
  * ============================================================================
@@ -26,13 +29,33 @@ export const metadata = buildMetadata({
 export const dynamic = 'force-dynamic'
 
 export default async function SignupPage({ searchParams }) {
-  // Already signed in here? Then this page is not for you. See lib/guards.js.
-  await redirectIfSignedIn()
-
   const params = await searchParams
-  const plans = await getPublicPlans()
-
   const requested = typeof params?.plan === 'string' ? params.plan : null
+
+  // Already signed in? Say so, rather than sending them to their own clinic
+  // without a word (which is what redirectIfSignedIn did here). They can go
+  // there, or sign out and come back to this form. See SignedInNotice.js.
+  const session = await auth()
+  const home = accountHome(session?.user)
+  if (home) {
+    const user = session.user
+    const clinic = user.clinicSlug ? await getClinicBySlug(user.clinicSlug) : null
+    const placeName = user.role === 'platform' ? `${platform.name} (platform account)` : clinic?.name ?? null
+
+    return (
+      <SignedInNotice
+        name={user.name || user.email}
+        placeName={placeName}
+        homeHref={home}
+        // Fixed and short: the button does not wrap, and a clinic's name can be
+        // long enough to push it past a phone's edge. The text above names it.
+        homeLabel={user.role === 'platform' ? 'Go to Platform admin' : 'Go to my clinic'}
+        backTo={requested ? `/signup?plan=${encodeURIComponent(requested)}` : '/signup'}
+      />
+    )
+  }
+
+  const plans = await getPublicPlans()
   const selected = plans.find((p) => p.code === requested) || plans[0] || null
 
   return (

@@ -2,9 +2,12 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { platform } from '@/config/platform'
 import { getCurrentSlug } from '@/lib/tenant'
+import { auth } from '@/lib/auth'
+import { accountHome } from '@/lib/guards'
 import Button from '@/components/ui/Button'
 import ThemeToggle from '@/components/layout/ThemeToggle'
 import KokliLogo from '@/components/ui/KokliLogo'
+import PlatformAccount from './PlatformAccount'
 
 /**
  * ============================================================================
@@ -53,6 +56,29 @@ export default async function PlatformLayout({ children }) {
    */
   if (await getCurrentSlug()) notFound()
 
+  /**
+   * Signed in? Then the header says so.
+   *
+   * The session cookie is set on the parent domain (auth.config.js), so kokli.in
+   * sees a clinic owner's session too. This header used to show "Sign in" and
+   * "Start free trial" to everybody regardless — and both took a signed-in
+   * owner straight to their own clinic, which looked like the site ignoring
+   * them. Now a signed-in account gets the same menu its clinic's site shows.
+   *
+   * Only what the menu draws crosses to the browser: everything handed to a
+   * Client Component is written into the page.
+   */
+  const session = await auth()
+  const home = accountHome(session?.user)
+  const account = home
+    ? {
+        name: session.user.name ?? null,
+        email: session.user.email ?? null,
+        image: session.user.image ?? null,
+        role: session.user.role,
+      }
+    : null
+
   return (
     <div className="flex min-h-screen flex-col">
       {/* The same bar a clinic's website wears — a floating capsule inset from
@@ -88,15 +114,21 @@ export default async function PlatformLayout({ children }) {
 
           <div className="flex items-center gap-3">
             <ThemeToggle />
-            <Link
-              href="/login"
-              className="hidden shrink-0 px-2 text-[15px] font-medium whitespace-nowrap text-ink-500 transition-colors hover:text-ink-900 sm:block dark:text-ink-400 dark:hover:text-white"
-            >
-              Sign in
-            </Link>
-            <Button href="/signup" size="sm" className="rounded-full">
-              Start free trial
-            </Button>
+            {account ? (
+              <PlatformAccount user={account} homeHref={home} />
+            ) : (
+              <>
+                <Link
+                  href="/login"
+                  className="hidden shrink-0 px-2 text-[15px] font-medium whitespace-nowrap text-ink-500 transition-colors hover:text-ink-900 sm:block dark:text-ink-400 dark:hover:text-white"
+                >
+                  Sign in
+                </Link>
+                <Button href="/signup" size="sm" className="rounded-full">
+                  Start free trial
+                </Button>
+              </>
+            )}
           </div>
         </nav>
       </header>
