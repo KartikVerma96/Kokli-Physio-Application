@@ -18,14 +18,15 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { signOut } from 'next-auth/react'
 import {
-  Menu, X, ChevronDown, LayoutDashboard, CalendarCheck, LogOut, User,
-  Phone, Stethoscope, Shield, Video,
+  Menu, X, ChevronDown, LayoutDashboard, LogOut,
+  Phone, Stethoscope, Video,
 } from 'lucide-react'
-import { cn, initials } from '@/lib/utils'
+import { cn } from '@/lib/utils'
 import { telLink } from '@/lib/clinicView'
 import Button from '@/components/ui/Button'
 import Icon from '@/components/ui/Icon'
 import ThemeToggle from './ThemeToggle'
+import UserMenu from './UserMenu'
 
 const LINKS = [
   { href: '/', label: 'Home' },
@@ -418,108 +419,5 @@ export default function Navbar({ site, user, services }) {
         </div>
       )}
     </>
-  )
-}
-
-/* -------------------------------------------------------------------------- */
-/*  USER DROPDOWN                                                             */
-/* -------------------------------------------------------------------------- */
-
-function UserMenu({ user, open, setOpen, homeHref }) {
-  const ref = useRef(null)
-
-  // Close when the user clicks anywhere outside the menu. This is the standard
-  // dropdown pattern: listen on the document, and check whether the click
-  // landed inside our own subtree.
-  useEffect(() => {
-    if (!open) return
-    const onClick = (event) => {
-      if (ref.current && !ref.current.contains(event.target)) setOpen(false)
-    }
-    document.addEventListener('mousedown', onClick)
-    return () => document.removeEventListener('mousedown', onClick)
-  }, [open, setOpen])
-
-  const staff = ['admin', 'physio'].includes(user.role)
-
-  return (
-    <div className="relative" ref={ref}>
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="flex items-center gap-2 rounded-xl p-1 pr-2 transition-colors hover:bg-brand-50 dark:hover:bg-brand-500/10"
-        aria-expanded={open}
-        aria-haspopup="menu"
-      >
-        {user.image ? (
-          /* A plain <img>, not next/image. Google avatar URLs are on an external
-             domain, which next/image would require whitelisting in next.config.mjs
-             — and for a 32px avatar the optimisation is not worth the configuration.
-
-             Note the disable comment has to sit on the line IMMEDIATELY before the
-             element. Put an explanation between them and the directive applies to
-             the comment instead, which is a genuinely confusing five minutes. */
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={user.image} alt="" className="size-8 rounded-full object-cover" />
-        ) : (
-          <span className="grid size-8 place-items-center rounded-full bg-brand-100 text-xs font-bold text-brand-700 dark:bg-brand-500/20 dark:text-brand-200">
-            {initials(user.name)}
-          </span>
-        )}
-        <ChevronDown className={cn('size-3.5 text-ink-400 transition-transform', open && 'rotate-180')} aria-hidden="true" />
-      </button>
-
-      {open && (
-        <div role="menu" className="card absolute right-0 top-full mt-2 w-60 animate-fade-up overflow-hidden p-1.5 shadow-float">
-          <div className="border-b border-ink-100 px-3 py-2.5 dark:border-ink-800">
-            <p className="truncate text-sm font-bold">{user.name}</p>
-            <p className="truncate text-xs text-ink-500">{user.email}</p>
-            {staff && (
-              <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-brand-700 dark:bg-brand-500/15 dark:text-brand-200">
-                <Shield className="size-2.5" aria-hidden="true" />
-                {user.role}
-              </span>
-            )}
-          </div>
-
-          <div className="py-1">
-            <MenuLink href={homeHref} icon={LayoutDashboard}>
-              {staff ? 'Admin panel' : 'My dashboard'}
-            </MenuLink>
-            {!staff && (
-              <>
-                <MenuLink href="/dashboard/appointments" icon={CalendarCheck}>My appointments</MenuLink>
-                <MenuLink href="/dashboard/profile" icon={User}>Profile & history</MenuLink>
-              </>
-            )}
-          </div>
-
-          <div className="border-t border-ink-100 pt-1 dark:border-ink-800">
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => signOut({ callbackUrl: '/' })}
-              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm font-medium text-red-600 transition-colors hover:bg-red-50 dark:hover:bg-red-950/40"
-            >
-              <LogOut className="size-4" aria-hidden="true" />
-              Sign out
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
-function MenuLink({ href, icon: LinkIcon, children }) {
-  return (
-    <Link
-      href={href}
-      role="menuitem"
-      className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium text-ink-700 transition-colors hover:bg-brand-50/70 dark:text-ink-200 dark:hover:bg-brand-500/10"
-    >
-      <LinkIcon className="size-4 text-ink-400" aria-hidden="true" />
-      {children}
-    </Link>
   )
 }
